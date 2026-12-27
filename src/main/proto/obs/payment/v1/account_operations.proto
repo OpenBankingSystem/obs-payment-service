@@ -1,0 +1,118 @@
+syntax = "proto3";
+package obs.payment.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.payment.api.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AccountOperationsProtocol";
+
+// Corporate reads require an authenticated corporate context and the caller's
+// current account access. RecordAccountOperation is exclusively available to
+// separately allowlisted bank-updater mTLS workloads. Instruction lifecycle
+// events never create ledger movements or change account balances.
+service PaymentAccountOperationsService {
+  rpc ListAccountOperations(ListAccountOperationsRequest) returns (AccountOperationPage);
+  rpc SummarizeAccountOperations(SummarizeAccountOperationsRequest) returns (AccountOperationSummary);
+  rpc RecordAccountOperation(RecordAccountOperationRequest) returns (AccountOperation);
+}
+
+enum AccountOperationDirection {
+  ACCOUNT_OPERATION_DIRECTION_UNSPECIFIED = 0;
+  ACCOUNT_OPERATION_DIRECTION_ALL = 1;
+  ACCOUNT_OPERATION_DIRECTION_INCOMING = 2;
+  ACCOUNT_OPERATION_DIRECTION_OUTGOING = 3;
+}
+
+message AccountOperation {
+  string id = 1;
+  string client_id = 2;
+  string account_id = 3;
+  string bank_operation_id = 4;
+  AccountOperationDirection direction = 5;
+  int64 amount_minor = 6;
+  // Canonical ISO 4217 alphabetic currency code of the account.
+  string currency = 7;
+  // Bank posting time. Persisted timestamps have microsecond resolution.
+  google.protobuf.Timestamp occurred_at = 8;
+  optional string counterparty_iban = 9;
+  optional string counterparty_name = 10;
+  optional string purpose = 11;
+  optional string payment_id = 12;
+  google.protobuf.Timestamp recorded_at = 13;
+  // Bank operational day and value date (YYYY-MM-DD), when the bank reports them.
+  optional string booking_date = 14;
+  optional string value_date = 15;
+  optional string counterparty_tax_id = 16;
+  optional string document_number = 17;
+}
+
+message ListAccountOperationsRequest {
+  string corporate_context_token = 1;
+  string account_id = 2;
+  // Omission defaults to ALL; explicit UNSPECIFIED is invalid.
+  optional AccountOperationDirection direction = 3;
+  // Inclusive ISO calendar dates (YYYY-MM-DD), interpreted in Europe/Kyiv.
+  optional string from = 4;
+  optional string to = 5;
+  int32 page = 6;
+  // Defaults to 50; explicit size must be 1..100, page must be 0..10000.
+  optional int32 size = 7;
+}
+
+message SummarizeAccountOperationsRequest {
+  string corporate_context_token = 1;
+  string account_id = 2;
+  optional AccountOperationDirection direction = 3;
+  optional string from = 4;
+  optional string to = 5;
+}
+
+message AccountOperationPage {
+  string account_id = 1;
+  string currency = 2;
+  repeated AccountOperation operations = 3;
+  int32 page = 4;
+  int32 size = 5;
+  bool has_next = 6;
+}
+
+message AccountOperationSummary {
+  string account_id = 1;
+  string currency = 2;
+  AccountOperationDirection direction = 3;
+  int64 incoming_count = 4;
+  int64 outgoing_count = 5;
+  int64 total_count = 6;
+  // Arbitrary precision base-10 minor unit amounts over the entire filter,
+  // independently of list pagination. total = incoming + outgoing;
+  // net = incoming - outgoing and may be negative.
+  string incoming_minor = 7;
+  string outgoing_minor = 8;
+  string total_minor = 9;
+  string net_minor = 10;
+}
+
+message RecordAccountOperationRequest {
+  string client_id = 1;
+  string account_id = 2;
+  // Idempotency identity scoped to client + account. Exact payload replays
+  // return the original movement; different content returns ABORTED.
+  string bank_operation_id = 3;
+  // Only INCOMING and OUTGOING are allowed for a posted movement.
+  AccountOperationDirection direction = 4;
+  int64 amount_minor = 5;
+  string currency = 6;
+  google.protobuf.Timestamp occurred_at = 7;
+  optional string counterparty_iban = 8;
+  optional string counterparty_name = 9;
+  optional string purpose = 10;
+  // Optional reference to a payment instruction of the same client.
+  optional string payment_id = 11;
+  // Bank operational day and value date (YYYY-MM-DD), when the bank reports them.
+  optional string booking_date = 12;
+  optional string value_date = 13;
+  // EDRPOU, RNOKPP or a foreign tax identifier, 1..20 ASCII letters or digits.
+  optional string counterparty_tax_id = 14;
+  optional string document_number = 15;
+}

@@ -1,0 +1,79 @@
+syntax = "proto3";
+package obs.payment.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.payment.api.v1";
+option java_multiple_files = true;
+option java_outer_classname = "SwiftTrackingProtocol";
+
+// Route of a SWIFT payment through the correspondent banks. Tracking never changes the
+// payment state: terminal bank outcomes arrive only through PaymentService/UpdateBankStatus.
+service PaymentSwiftTrackingService {
+  // Delegated read in the user's corporate context.
+  rpc GetSwiftTracking(GetSwiftTrackingRequest) returns (SwiftTracking);
+  // Only separately allowlisted bank-updater workloads.
+  rpc RecordSwiftTracking(RecordSwiftTrackingRequest) returns (SwiftTrackingEvent);
+}
+
+enum SwiftTrackingStatus {
+  SWIFT_TRACKING_STATUS_UNSPECIFIED = 0;
+  // The payment left the sending bank.
+  SWIFT_TRACKING_STATUS_SENT = 1;
+  // Settlement in progress.
+  SWIFT_TRACKING_STATUS_ACSP = 2;
+  // A bank in the chain is waiting for documents, funds or a decision.
+  SWIFT_TRACKING_STATUS_PDNG = 3;
+  // Credited to the beneficiary account.
+  SWIFT_TRACKING_STATUS_ACCC = 4;
+  SWIFT_TRACKING_STATUS_RJCT = 5;
+  // Funds are being returned to the payer.
+  SWIFT_TRACKING_STATUS_RETN = 6;
+}
+
+message SwiftTrackingEvent {
+  string id = 1;
+  SwiftTrackingStatus status = 2;
+  // Bank reason code such as G000, G001 or AC04.
+  optional string reason_code = 3;
+  // Bank that reported the step.
+  string agent_bic = 4;
+  // Bank the payment was forwarded to, when reported.
+  optional string next_agent_bic = 5;
+  // Amount after this step and the fee deducted by the reporting bank, in minor units.
+  optional int64 amount_minor = 6;
+  optional string currency = 7;
+  optional int64 fee_minor = 8;
+  optional string fee_currency = 9;
+  google.protobuf.Timestamp reported_at = 10;
+}
+
+message SwiftTracking {
+  string payment_id = 1;
+  // Absent until the payment is first submitted to the bank.
+  optional string uetr = 2;
+  // Status of the most recently reported step; absent without steps.
+  optional SwiftTrackingStatus status = 3;
+  // Newest first, at most 200.
+  repeated SwiftTrackingEvent events = 4;
+}
+
+message GetSwiftTrackingRequest { string corporate_context_token = 1; string payment_id = 2; }
+
+message RecordSwiftTrackingRequest {
+  string client_id = 1;
+  string payment_id = 2;
+  // Must equal the UETR of the payment.
+  string uetr = 3;
+  // Permanent idempotency identity within the client; 1..128 ASCII letters, digits or ._:-
+  string event_id = 4;
+  SwiftTrackingStatus status = 5;
+  optional string reason_code = 6;
+  string agent_bic = 7;
+  optional string next_agent_bic = 8;
+  optional int64 amount_minor = 9;
+  optional string currency = 10;
+  optional int64 fee_minor = 11;
+  optional string fee_currency = 12;
+  google.protobuf.Timestamp reported_at = 13;
+}

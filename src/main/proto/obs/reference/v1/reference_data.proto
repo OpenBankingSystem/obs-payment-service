@@ -1,0 +1,32 @@
+syntax = "proto3";
+package obs.reference.v1;
+
+// Consumer subset of obs-reference-data-service/api/src/main/proto/obs/reference/v1/reference_data.proto.
+// RPC names and field numbers remain wire compatible with the owner.
+option java_package = "ua.obs.payment.integration.referencewire";
+option java_multiple_files = true;
+option java_outer_classname = "PaymentReferenceDataProtocol";
+
+service ReferenceDataService {
+  rpc LookupEntries(LookupEntriesRequest) returns (LookupEntriesResponse);
+  rpc GetOfficialRates(GetOfficialRatesRequest) returns (OfficialRates);
+}
+message Entry {
+  string code = 1;
+  string name = 2;
+  map<string, string> attributes = 3;
+  bool active = 4;
+}
+message EntryKey { string directory = 1; string code = 2; }
+enum LookupStatus {
+  LOOKUP_STATUS_UNSPECIFIED = 0;
+  LOOKUP_STATUS_FOUND = 1;
+  LOOKUP_STATUS_NOT_FOUND = 2;
+  LOOKUP_STATUS_UNAVAILABLE = 3;
+}
+message LookupEntriesRequest { repeated EntryKey keys = 1; }
+message LookupResult { EntryKey key = 1; LookupStatus status = 2; Entry entry = 3; }
+message LookupEntriesResponse { repeated LookupResult results = 1; }
+message GetOfficialRatesRequest { optional string date = 1; repeated string currencies = 2; }
+message OfficialRates { string date = 1; repeated OfficialRate rates = 2; }
+message OfficialRate { string currency = 1; string numeric_code = 2; string name = 3; string uah_per_unit = 4; }

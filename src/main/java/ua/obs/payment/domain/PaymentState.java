@@ -1,0 +1,2 @@
+package ua.obs.payment.domain;
+public enum PaymentState { DRAFT, READY, AUTHORIZED, QUEUED, SENDING, IN_BANK, EXECUTED, REJECTED, FAILED, CANCELLED, UNDER_REVIEW }

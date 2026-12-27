@@ -1,0 +1,64 @@
+syntax = "proto3";
+package obs.payment.v1;
+
+import "obs/payment/v1/payment.proto";
+
+option java_package = "ua.obs.payment.api.v1";
+option java_multiple_files = true;
+option java_outer_classname = "StandingOrderProtocol";
+
+// Signing of recurring payment orders. Everything else is REST for the company's users.
+service PaymentStandingOrderService {
+  // PAYMENT_DELEGATED_CALLERS, on behalf of the user in the token.
+  rpc ReadStandingOrder(ReadStandingOrderRequest) returns (StandingOrder);
+  // PAYMENT_AUTHORIZERS, after all signatures were verified. Repeating the same call returns the authorized order.
+  rpc AuthorizeStandingOrder(AuthorizeStandingOrderRequest) returns (StandingOrder);
+}
+enum StandingOrderState {
+  STANDING_ORDER_STATE_UNSPECIFIED = 0;
+  STANDING_ORDER_STATE_DRAFT = 1;
+  STANDING_ORDER_STATE_READY = 2;
+  STANDING_ORDER_STATE_AUTHORIZED = 3;
+  STANDING_ORDER_STATE_ACTIVE = 4;
+  STANDING_ORDER_STATE_PAUSED = 5;
+  STANDING_ORDER_STATE_COMPLETED = 6;
+  STANDING_ORDER_STATE_CANCELLED = 7;
+}
+enum Cadence { CADENCE_UNSPECIFIED = 0; CADENCE_WEEKLY = 1; CADENCE_MONTHLY = 2; }
+enum NonWorkingDayRule {
+  NON_WORKING_DAY_RULE_UNSPECIFIED = 0;
+  NON_WORKING_DAY_RULE_NEXT = 1;
+  NON_WORKING_DAY_RULE_PREVIOUS = 2;
+  NON_WORKING_DAY_RULE_SAME = 3;
+}
+message StandingOrderSchedule {
+  Cadence cadence = 1;
+  // Every n weeks or months, 1..12, counted from start_date.
+  int32 interval = 2;
+  // ISO dates; both are included.
+  string start_date = 3;
+  string end_date = 4;
+  NonWorkingDayRule non_working_day = 5;
+}
+// The signed content. payment has no dates; its document_number is a prefix, "{period}" in its purpose is the scheduled month.
+message StandingOrderData {
+  PaymentData payment = 1;
+  StandingOrderSchedule schedule = 2;
+}
+message StandingOrder {
+  string id = 1;
+  string client_id = 2;
+  StandingOrderState state = 3;
+  int64 revision = 4;
+  string content_hash = 5;
+  StandingOrderData data = 6;
+  optional string authorization_reference = 7;
+}
+message ReadStandingOrderRequest { string corporate_context_token = 1; string standing_order_id = 2; }
+message AuthorizeStandingOrderRequest {
+  string client_id = 1;
+  string standing_order_id = 2;
+  optional int64 expected_revision = 3;
+  string content_hash = 4;
+  string authorization_reference = 5;
+}

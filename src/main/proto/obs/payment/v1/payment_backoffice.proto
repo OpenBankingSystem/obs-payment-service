@@ -1,0 +1,52 @@
+syntax = "proto3";
+package obs.payment.v1;
+
+import "google/protobuf/timestamp.proto";
+import "obs/payment/v1/payment.proto";
+
+option java_package = "ua.obs.payment.api.v1";
+option java_multiple_files = true;
+option java_outer_classname = "PaymentBackofficeProtocol";
+
+// Read-only employee API. Only a separately allowlisted mTLS Backoffice workload
+// may call these methods. It must authenticate/MFA-authorize the employee before
+// asserting employee_id; this field is attribution, never a replacement for mTLS.
+// No corporate context token or client-user impersonation is accepted here.
+service PaymentBackofficeService {
+  rpc ListPayments(BackofficeListPaymentsRequest) returns (PaymentPage);
+  rpc ReadPayment(BackofficeReadPaymentRequest) returns (Payment);
+  rpc ListHistory(BackofficeListHistoryRequest) returns (BackofficePaymentHistoryPage);
+}
+
+message BackofficeListPaymentsRequest {
+  string employee_id = 1;
+  optional string client_id = 2;
+  optional PaymentState state = 3;
+  optional PaymentType type = 4;
+  optional string currency = 5;
+  // Inclusive lower and exclusive upper bound on payment creation time.
+  google.protobuf.Timestamp created_from = 6;
+  google.protobuf.Timestamp created_to = 7;
+  int32 page = 8;
+  // Defaults to 50; explicit size must be 1..100, page must be 0..10000.
+  optional int32 size = 9;
+}
+message BackofficeReadPaymentRequest {
+  string employee_id = 1;
+  string payment_id = 2;
+  // Optional company boundary assertion. Mismatch returns NOT_FOUND.
+  optional string client_id = 3;
+}
+message BackofficeListHistoryRequest {
+  string employee_id = 1;
+  string payment_id = 2;
+  optional string client_id = 3;
+  int32 page = 4;
+  optional int32 size = 5;
+}
+message BackofficePaymentHistoryPage {
+  repeated PaymentHistory events = 1;
+  int32 page = 2;
+  int32 size = 3;
+  bool has_next = 4;
+}

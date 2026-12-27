@@ -1,0 +1,158 @@
+spring:
+  kafka:
+    bootstrap-servers: ${AUDIT_KAFKA_BOOTSTRAP_SERVERS:kafka:9092}
+    properties:
+      ssl.protocol: TLSv1.3
+      ssl.enabled.protocols: TLSv1.3
+  application:
+    name: obs-payment-service
+  threads:
+    virtual:
+      enabled: true
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  datasource:
+    url: ${PAYMENT_DB_URL}
+    username: ${PAYMENT_DB_USERNAME}
+    password: ${PAYMENT_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+  flyway:
+    schemas: payment
+    default-schema: payment
+  grpc:
+    server:
+      port: ${PAYMENT_GRPC_PORT:9090}
+      max-inbound-message-size: 128KB
+      reflection:
+        enabled: false
+      ssl:
+        enabled: true
+        bundle: payment-server
+        client-auth: REQUIRE
+  ssl:
+    bundle:
+      pem:
+        payment-server:
+          options:
+            enabled-protocols: TLSv1.3
+          keystore:
+            certificate: ${PAYMENT_TLS_CERTIFICATE}
+            private-key: ${PAYMENT_TLS_PRIVATE_KEY}
+          truststore:
+            certificate: ${PAYMENT_TLS_CA}
+server:
+  port: ${PAYMENT_HTTP_PORT:8080}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db
+  tracing:
+    sampling:
+      probability: ${PAYMENT_TRACE_SAMPLE_RATE:0.1}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${PAYMENT_OTLP_ENDPOINT:http://localhost:4318}/v1/traces
+  otlp:
+    metrics:
+      export:
+        url: ${PAYMENT_OTLP_ENDPOINT:http://localhost:4318}/v1/metrics
+payment:
+  test-signing:
+    enabled: ${PAYMENT_TEST_SIGNING_ENABLED:false}
+  workloads:
+    delegated-callers: ${PAYMENT_DELEGATED_CALLERS:}
+    authorizers: ${PAYMENT_AUTHORIZERS:}
+    bank-updaters: ${PAYMENT_BANK_UPDATERS:}
+    backoffice-readers: ${PAYMENT_BACKOFFICE_READERS:}
+    payroll-creators: ${PAYMENT_PAYROLL_CREATORS:}
+    budget-readers: ${PAYMENT_BUDGET_READERS:}
+  dependencies:
+    auth: ${PAYMENT_AUTH_ADDRESS:}
+    access: ${PAYMENT_ACCESS_ADDRESS:}
+    account: ${PAYMENT_ACCOUNT_ADDRESS:}
+    certificate: ${PAYMENT_DEPENDENCY_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_DEPENDENCY_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_DEPENDENCY_TLS_CA:}
+    # Separate machine reads from the delegated customer's Account identity.
+    account-reader-certificate: ${PAYMENT_ACCOUNT_READER_TLS_CERTIFICATE:}
+    account-reader-private-key: ${PAYMENT_ACCOUNT_READER_TLS_PRIVATE_KEY:}
+    account-reader-ca: ${PAYMENT_ACCOUNT_READER_TLS_CA:}
+  bank:
+    address: ${PAYMENT_BANK_ADDRESS:}
+    certificate: ${PAYMENT_BANK_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_BANK_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_BANK_TLS_CA:}
+    deadline-ms: ${PAYMENT_BANK_DEADLINE_MS:10000}
+  esign:
+    address: ${PAYMENT_ESIGN_ADDRESS:}
+    certificate: ${PAYMENT_ESIGN_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_ESIGN_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_ESIGN_TLS_CA:}
+    deadline-ms: ${PAYMENT_ESIGN_DEADLINE_MS:1500}
+    max-response-bytes: ${PAYMENT_ESIGN_MAX_RESPONSE_BYTES:16777216}
+  # Without an address codes are not verified and every such field gets a NOT_VERIFIED warning.
+  reference:
+    address: ${PAYMENT_REFERENCE_ADDRESS:}
+    certificate: ${PAYMENT_REFERENCE_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_REFERENCE_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_REFERENCE_TLS_CA:}
+    deadline-ms: ${PAYMENT_REFERENCE_DEADLINE_MS:1000}
+    threshold-uah: ${PAYMENT_REFERENCE_THRESHOLD_UAH:400000}
+  # Missing configuration blocks any payment requiring sanctions screening.
+  compliance:
+    address: ${PAYMENT_COMPLIANCE_ADDRESS:}
+    certificate: ${PAYMENT_COMPLIANCE_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_COMPLIANCE_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_COMPLIANCE_TLS_CA:}
+    deadline-ms: ${PAYMENT_COMPLIANCE_DEADLINE_MS:3000}
+  # Without an address payments cannot be submitted.
+  anti-fraud:
+    address: ${PAYMENT_ANTI_FRAUD_ADDRESS:}
+    certificate: ${PAYMENT_ANTI_FRAUD_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_ANTI_FRAUD_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_ANTI_FRAUD_TLS_CA:}
+    deadline-ms: ${PAYMENT_ANTI_FRAUD_DEADLINE_MS:1500}
+    # How often one held payment is checked, and how often due ones are looked for.
+    review-interval: ${PAYMENT_ANTI_FRAUD_REVIEW_INTERVAL:PT30S}
+    poll-interval-ms: ${PAYMENT_ANTI_FRAUD_POLL_INTERVAL_MS:5000}
+  standing-orders:
+    enabled: ${PAYMENT_STANDING_ORDERS_ENABLED:true}
+    poll-interval-ms: ${PAYMENT_STANDING_ORDERS_POLL_INTERVAL_MS:60000}
+  dispatch:
+    enabled: ${PAYMENT_DISPATCH_ENABLED:true}
+    poll-interval-ms: ${PAYMENT_DISPATCH_POLL_INTERVAL_MS:1000}
+    lease-duration: PT2M
+    max-attempts: 8
+  operation-events:
+    relay-enabled: ${PAYMENT_OPERATION_EVENTS_RELAY_ENABLED:true}
+    topic: ${PAYMENT_OPERATION_EVENTS_TOPIC:obs.payment.account-operations.v1}
+    poll-interval-ms: ${PAYMENT_OPERATION_EVENTS_POLL_INTERVAL_MS:1000}
+    batch-size: ${PAYMENT_OPERATION_EVENTS_BATCH_SIZE:100}
+    publish-timeout-ms: ${PAYMENT_OPERATION_EVENTS_PUBLISH_TIMEOUT_MS:10000}
+
+obs:
+  audit:
+    schema: payment
+    relay-enabled: ${PAYMENT_AUDIT_RELAY_ENABLED:true}
+    poll-interval-ms: ${PAYMENT_AUDIT_POLL_INTERVAL_MS:1000}
+    batch-size: ${PAYMENT_AUDIT_BATCH_SIZE:100}
+    publish-timeout-ms: ${PAYMENT_AUDIT_PUBLISH_TIMEOUT_MS:10000}

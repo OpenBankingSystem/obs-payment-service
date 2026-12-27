@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package obs.antifraud.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.payment.integration.antifraudwire";
+option java_multiple_files = true;
+option java_outer_classname = "PaymentRiskProtocol";
+
+// Risk decisions for signed payments, for the payment service only (FRAUD_PAYMENT_CALLERS). A held payment
+// must not leave until status becomes RELEASED; REJECTED and EXPIRED are final. Unavailable means do not send.
+service PaymentRiskService {
+  // One decision per payment revision. An identical retry returns the same assessment in its current status;
+  // the same revision under another key fails with ALREADY_EXISTS.
+  rpc AssessPaymentRisk(AssessPaymentRiskRequest) returns (PaymentRiskAssessment);
+  // Current status of one of the caller's assessments; poll this for held payments.
+  rpc GetPaymentRiskAssessment(GetPaymentRiskAssessmentRequest) returns (PaymentRiskAssessment);
+  // Check current controls just before dispatch. Never cache a positive decision or send on error.
+  rpc CheckPaymentDispatch(CheckPaymentDispatchRequest) returns (PaymentDispatchDecision);
+}
+
+message AssessPaymentRiskRequest {
+  string idempotency_key = 1;
+  // The corporate client the payment is made from.
+  string client_id = 2;
+  // The customer user (UUIDv7) who submitted the payment.
+  string user_id = 3;
+  string payment_id = 4;
+  int64 payment_revision = 5;
+  // Lowercase hex SHA-256 of the signed content.
+  string content_hash = 6;
+  // When the payment service received the submission; at most 60 seconds old.
+  google.protobuf.Timestamp requested_at = 7;
+  int64 amount_minor = 8;
+  // ISO 4217 alpha or numeric code.
+  string currency = 9;
+  // Payment service's type, e.g. DOMESTIC or SWIFT.
+  string payment_type = 10;
+  // Optional. Only fingerprinted: never stored, logged or returned.
+  string beneficiary_account = 11;
+  // Optional. EDRPOU, ID-card number or RNOKPP. Only fingerprinted.
+  string beneficiary_tax_id = 12;
+}
+
+message GetPaymentRiskAssessmentRequest {
+  string assessment_id = 1;
+}
+
+message CheckPaymentDispatchRequest {
+  // Empty only for legacy queue entries. Exactly one matching assessment must exist.
+  string assessment_id = 1;
+  string client_id = 2;
+  string payment_id = 3;
+  string content_hash = 4;
+  // Same optional identifiers as in AssessPaymentRisk. Never persisted in the clear.
+  string beneficiary_account = 5;
+  string beneficiary_tax_id = 6;
+}
+
+message PaymentDispatchDecision {
+  string assessment_id = 1;
+  string client_id = 2;
+  string payment_id = 3;
+  string content_hash = 4;
+  bool allowed = 5;
+  google.protobuf.Timestamp checked_at = 6;
+}
+
+message PaymentRiskAssessment {
+  string assessment_id = 1;
+  string payment_id = 2;
+  int64 payment_revision = 3;
+  // The decision at assessment time.
+  PaymentRiskDecision decision = 4;
+  // Where the decision stands now. Only CLEARED and RELEASED allow the payment to leave.
+  PaymentRiskStatus status = 5;
+  // Coarse and stable; may gain new values.
+  string reason_code = 6;
+  google.protobuf.Timestamp assessed_at = 7;
+  // HOLD only: an unresolved hold expires as rejected at this time.
+  google.protobuf.Timestamp review_deadline = 8;
+}
+
+enum PaymentRiskDecision {
+  PAYMENT_RISK_DECISION_UNSPECIFIED = 0;
+  PAYMENT_RISK_DECISION_ALLOW = 1;
+  PAYMENT_RISK_DECISION_HOLD = 2;
+  PAYMENT_RISK_DECISION_DENY = 3;
+}
+
+enum PaymentRiskStatus {
+  PAYMENT_RISK_STATUS_UNSPECIFIED = 0;
+  PAYMENT_RISK_STATUS_CLEARED = 1;
+  PAYMENT_RISK_STATUS_PENDING_REVIEW = 2;
+  PAYMENT_RISK_STATUS_RELEASED = 3;
+  PAYMENT_RISK_STATUS_REJECTED = 4;
+  PAYMENT_RISK_STATUS_EXPIRED = 5;
+}

@@ -1,0 +1,133 @@
+syntax = "proto3";
+package obs.compliance.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.payment.integration.compliancewire";
+option java_multiple_files = true;
+option java_outer_classname = "ComplianceProtocol";
+
+// Sanctions screening of the parties of one operation. Only allowlisted service workloads.
+service ScreeningService {
+  // Safe to repeat. FAILED_PRECONDITION / LISTS_NOT_READY: required lists are missing or stale, nothing can be concluded.
+  rpc Screen(ScreenRequest) returns (ScreenResponse);
+}
+
+// Decisions of the bank's compliance officers. Only the Backoffice workload, after it authenticated the
+// employee and checked the right; employee_id is attribution, never a credential.
+service ComplianceReviewService {
+  rpc ListCases(ListCasesRequest) returns (ListCasesResponse);
+  rpc GetCase(GetCaseRequest) returns (Case);
+  rpc DecideCase(DecideCaseRequest) returns (Case);
+  rpc ListLists(ListListsRequest) returns (ListListsResponse);
+}
+
+enum ScreeningStatus {
+  SCREENING_STATUS_UNSPECIFIED = 0;
+  // No match in any loaded list, or an officer cleared exactly these matches.
+  SCREENING_STATUS_CLEAR = 1;
+  // Similar to a listed subject; an officer must decide. Ask again later with the same subject.
+  SCREENING_STATUS_REVIEW = 2;
+  // Prohibited country, or an officer confirmed the match.
+  SCREENING_STATUS_BLOCKED = 3;
+}
+
+message ScreenRequest {
+  string client_id = 1;
+  // UPPER_SNAKE_CASE, for example PAYMENT.
+  string subject_type = 2;
+  string subject_id = 3;
+  // 1..20 parties.
+  repeated Party parties = 4;
+}
+message Party {
+  // For example beneficiary, beneficiary_bank, actual_payer.
+  string role = 1;
+  string name = 2;
+  // ISO 3166-1 alpha-2.
+  optional string country = 3;
+  // Tax or registration number, BIC.
+  repeated string identifiers = 4;
+}
+// Deliberately without details: the caller must not tell the customer why the operation waits.
+message ScreenResponse {
+  ScreeningStatus status = 1;
+  string screening_id = 2;
+}
+
+enum CaseState {
+  CASE_STATE_UNSPECIFIED = 0;
+  CASE_STATE_OPEN = 1;
+  // Not the listed subject.
+  CASE_STATE_CLEARED = 2;
+  // The listed subject; the operation stays blocked.
+  CASE_STATE_CONFIRMED = 3;
+}
+message Case {
+  string id = 1;
+  string client_id = 2;
+  string subject_type = 3;
+  string subject_id = 4;
+  CaseState state = 5;
+  int64 revision = 6;
+  repeated Party parties = 7;
+  repeated Match matches = 8;
+  google.protobuf.Timestamp opened_at = 9;
+  optional string decided_by = 10;
+  optional string reason = 11;
+  google.protobuf.Timestamp decided_at = 12;
+}
+message Match {
+  string party_role = 1;
+  string party_name = 2;
+  // UA_NSDC, UN, EU, OFAC or BANK.
+  string list = 3;
+  // Identifier of the subject inside its list.
+  string source_id = 4;
+  string listed_name = 5;
+  // PERSON, ORGANISATION or OTHER.
+  string kind = 6;
+  string program = 7;
+  repeated string birth_dates = 8;
+  // NAME or IDENTIFIER.
+  string matched_by = 9;
+  // 0..100.
+  int32 score = 10;
+}
+
+message ListCasesRequest {
+  string employee_id = 1;
+  // Unspecified returns every state.
+  CaseState state = 2;
+  optional string client_id = 3;
+  // Defaults to 50; 1..200.
+  optional int32 page_size = 4;
+  string page_token = 5;
+}
+// Newest first.
+message ListCasesResponse { repeated Case cases = 1; string next_page_token = 2; }
+message GetCaseRequest { string employee_id = 1; string case_id = 2; }
+message DecideCaseRequest {
+  string employee_id = 1;
+  string case_id = 2;
+  int64 expected_revision = 3;
+  // CLEARED or CONFIRMED.
+  CaseState decision = 4;
+  // 10..1000 characters.
+  string reason = 5;
+}
+
+message ListListsRequest { string employee_id = 1; }
+message ListListsResponse { repeated SanctionsList lists = 1; }
+message SanctionsList {
+  string code = 1;
+  bool required = 2;
+  // 0 while never loaded.
+  int64 version = 3;
+  int32 subjects = 4;
+  // When the bank obtained the file last loaded or confirmed unchanged.
+  google.protobuf.Timestamp obtained_at = 5;
+  bool fresh = 6;
+  // Set while the newest file is refused; the previous version stays in use.
+  optional string last_error = 7;
+}

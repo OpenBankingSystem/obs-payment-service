@@ -1,0 +1,198 @@
+syntax = "proto3";
+package obs.account.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.payment.integration.accountwire";
+option java_multiple_files = true;
+option java_outer_classname = "AccountProtocol";
+
+// All RPCs require an authenticated, explicitly allowlisted mTLS workload.
+// Delegated RPCs additionally resolve client/user identity from Auth's corporate-context token.
+service AccountService {
+  rpc RegisterAccount(RegisterAccountRequest) returns (Account);
+  rpc ReplaceAccount(ReplaceAccountRequest) returns (Account);
+  rpc ReadAccount(ReadAccountRequest) returns (Account);
+  // Bank synchronization recovery after duplicate registration; requires a reader workload.
+  rpc LocateBankAccount(LocateBankAccountRequest) returns (Account);
+  rpc ListAccountsForUser(ListAccountsForUserRequest) returns (AccountPage);
+  rpc ReadAccountForUser(ReadAccountForUserRequest) returns (Account);
+  rpc CheckAccessForUser(CheckAccessForUserRequest) returns (AccessDecision);
+  rpc CheckPaymentForUser(CheckPaymentForUserRequest) returns (PaymentDecision);
+  rpc ReadPolicyForUser(ReadPolicyForUserRequest) returns (ClientAccountPolicy);
+  // Explicit client views require ACCESS_MANAGE for ACCOUNT_POLICY/client_id.
+  // client_id must match the authenticated corporate context.
+  rpc ReadClientPolicyForUser(ReadClientPolicyForUserRequest) returns (ClientAccountPolicy);
+  rpc ReadUserPolicyForUser(ReadUserPolicyForUserRequest) returns (UserAccountPolicy);
+  rpc ReplacePolicyForUser(ReplacePolicyForUserRequest) returns (ClientAccountPolicy);
+}
+
+enum AccountStatus {
+  ACCOUNT_STATUS_UNSPECIFIED = 0;
+  ACCOUNT_STATUS_ACTIVE = 1;
+  ACCOUNT_STATUS_BLOCKED = 2;
+  ACCOUNT_STATUS_CLOSED = 3;
+}
+
+enum BankAccountType {
+  BANK_ACCOUNT_TYPE_UNSPECIFIED = 0;
+  BANK_ACCOUNT_TYPE_SPECIAL = 1;
+  BANK_ACCOUNT_TYPE_CURRENT = 2;
+  BANK_ACCOUNT_TYPE_CARD = 3;
+  BANK_ACCOUNT_TYPE_DEPOSIT = 4;
+  BANK_ACCOUNT_TYPE_SPECIAL_OTHER = 5;
+  BANK_ACCOUNT_TYPE_ESCROW = 6;
+  BANK_ACCOUNT_TYPE_LOAN = 7;
+  BANK_ACCOUNT_TYPE_UNKNOWN = 8;
+}
+
+enum Effect {
+  EFFECT_UNSPECIFIED = 0;
+  EFFECT_ALLOW = 1;
+  EFFECT_DENY = 2;
+}
+
+// Bank-owned snapshot. Amounts use signed currency minor units; timestamps retain presence.
+// All six monetary fields and main_account are required on registration/replacement.
+message AccountDetails {
+  string client_id = 1;
+  string provider_code = 2;
+  string bank_account_id = 3;
+  string company_name = 4;
+  string account_name = 5;
+  optional string bank_client_id = 6;
+  string account_number = 7;
+  optional string balance_account_code = 8;
+  string currency_code = 9;
+  optional int32 currency_numeric_code = 10;
+  AccountStatus status = 11;
+  optional string account_type_name = 12;
+  BankAccountType bank_account_type = 13;
+  optional string branch_name = 14;
+  optional int64 balance = 15;
+  optional int64 blocked_amount = 16;
+  optional int64 overdraft_limit = 17;
+  optional int64 balance_begin_day = 18;
+  optional int64 turnover_debit = 19;
+  optional int64 turnover_credit = 20;
+  google.protobuf.Timestamp opened_date = 21;
+  google.protobuf.Timestamp date_last_move = 22;
+  google.protobuf.Timestamp date_first_move = 23;
+  google.protobuf.Timestamp last_synced_at = 24;
+  optional bool main_account = 25;
+  google.protobuf.Timestamp closed_date = 26;
+}
+
+message Account {
+  string id = 1;
+  AccountDetails data = 2;
+  int64 revision = 3;
+  google.protobuf.Timestamp created_at = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+message RegisterAccountRequest { AccountDetails data = 1; }
+message ReplaceAccountRequest {
+  string account_id = 1;
+  int64 expected_revision = 2;
+  AccountDetails data = 3;
+}
+message ReadAccountRequest {
+  string client_id = 1;
+  string account_id = 2;
+}
+message LocateBankAccountRequest {
+  string provider_code = 1;
+  string bank_account_id = 2;
+}
+message ListAccountsForUserRequest {
+  string corporate_context_token = 1;
+  // Zero uses the default of 50; an explicitly set size must be 1..100.
+  int32 page_size = 2;
+  string page_token = 3;
+}
+message AccountPage {
+  repeated Account accounts = 1;
+  string next_page_token = 2;
+}
+message ReadAccountForUserRequest {
+  string corporate_context_token = 1;
+  string account_id = 2;
+}
+message CheckAccessForUserRequest {
+  string corporate_context_token = 1;
+  string account_id = 2;
+  string feature_code = 3;
+  string action = 4;
+}
+message AccessDecision {
+  bool allowed = 1;
+  string code = 2;
+  int64 policy_revision = 3;
+}
+message CheckPaymentForUserRequest {
+  string corporate_context_token = 1;
+  string account_id = 2;
+  int64 amount_minor = 3;
+  string currency_code = 4;
+}
+message PaymentDecision {
+  bool allowed = 1;
+  string code = 2;
+  optional int64 effective_limit_minor = 3;
+  int64 policy_revision = 4;
+  int64 account_revision = 5;
+}
+message ReadPolicyForUserRequest { string corporate_context_token = 1; }
+message ReadClientPolicyForUserRequest {
+  string corporate_context_token = 1;
+  string client_id = 2;
+}
+message ReadUserPolicyForUserRequest {
+  string corporate_context_token = 1;
+  string client_id = 2;
+  string target_user_id = 3;
+}
+message ReplacePolicyForUserRequest {
+  string corporate_context_token = 1;
+  int64 expected_revision = 2;
+  PolicyDefinition definition = 3;
+}
+message AccessRule {
+  // Absent user/account selector matches every user/account within the token's client.
+  // At least one selector must be present. No client id can be overridden.
+  optional string user_id = 1;
+  optional string account_id = 2;
+  string feature_code = 3;
+  Effect effect = 4;
+}
+message PaymentLimit {
+  // Exactly one user/account selector must be present.
+  optional string user_id = 1;
+  optional string account_id = 2;
+  string currency_code = 3;
+  optional int64 max_amount_minor = 4;
+  optional bool enabled = 5;
+}
+message PolicyDefinition {
+  // Missing feature defaults to ALLOW. User+account rules override user-only/account-only
+  // rules, which override defaults; DENY wins among equally specific matching rules.
+  map<string, Effect> defaults = 1;
+  repeated AccessRule rules = 2;
+  repeated PaymentLimit limits = 3;
+}
+message ClientAccountPolicy {
+  string client_id = 1;
+  int64 revision = 2;
+  PolicyDefinition definition = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+message UserAccountPolicy {
+  string client_id = 1;
+  string user_id = 2;
+  int64 revision = 3;
+  // Configured client defaults, shared account rules/limits, and this user's rules/limits.
+  // This does not evaluate the target user's current Auth/Access entitlements.
+  PolicyDefinition definition = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}

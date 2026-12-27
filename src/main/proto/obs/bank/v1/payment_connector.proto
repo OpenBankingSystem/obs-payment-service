@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package obs.bank.v1;
+
+option java_package = "ua.obs.payment.integration.bankwire";
+option java_multiple_files = true;
+
+import "google/protobuf/timestamp.proto";
+import "obs/payment/v1/payment.proto";
+import "obs/payment/v1/standing_orders.proto";
+
+// Service implemented by the bank connector, rather than by obs-payment-service.
+// Authenticate and authorize the payment-service workload using its mTLS identity.
+service PaymentBankConnector {
+  rpc SubmitPaymentBank(SubmitPaymentBankRequest) returns (SubmitPaymentBankResponse);
+  // Read-only. Never submit or reserve funds in this RPC.
+  rpc LookupPaymentBank(LookupPaymentBankRequest) returns (LookupPaymentBankResponse);
+}
+
+message LookupPaymentBankRequest {
+  string payment_id = 1;
+  string client_id = 2;
+  string content_hash = 3;
+}
+
+enum BankLookupStatus {
+  BANK_LOOKUP_STATUS_UNKNOWN = 0;
+  BANK_LOOKUP_STATUS_ACCEPTED = 1;
+  // Proof of non-acceptance, including all in-flight attempts. Only this status permits resubmission.
+  BANK_LOOKUP_STATUS_NOT_ACCEPTED = 2;
+  // Definitive rejection. Never resubmit.
+  BANK_LOOKUP_STATUS_REJECTED = 3;
+}
+
+message LookupPaymentBankResponse {
+  string payment_id = 1;
+  string client_id = 2;
+  string content_hash = 3;
+  BankLookupStatus status = 4;
+  // Only for ACCEPTED, following the same validation rules as SubmitPaymentBankResponse.
+  string bank_payment_id = 5;
+  optional string uetr = 6;
+}
+
+message SubmitPaymentBankRequest {
+  // Permanent bank submission idempotency key. Never deduplicate only for a time window.
+  string payment_id = 1;
+  string client_id = 2;
+  // Current lifecycle revision; changes on queue/send transitions without changing content.
+  // Signature validation must use content_hash, not require this revision to equal signing time.
+  int64 revision = 3;
+  string content_hash = 4;
+  // Payment resolves this reference using the separately authenticated eSign reader.
+  string authorization_reference = 5;
+  obs.payment.v1.PaymentData data = 6;
+  google.protobuf.Timestamp created_at = 7;
+  // Exact immutable JSON envelope of the payment. Never reserialize. Signatures with their own signed_body
+  // cover that body instead; it repeats every field of this envelope.
+  bytes signed_body = 8;
+  string signing_hash = 9;
+  repeated VerifiedBankSignature signatures = 10;
+  // Explicit dev/test authorization; these approvals are never cryptographic signatures.
+  bool test_signing = 11;
+  repeated TestBankApproval test_approvals = 12;
+  // Set for SWIFT only and identical in every retry. Send it unchanged in the SWIFT message.
+  // Not part of the signed content.
+  optional string uetr = 13;
+  // Set for a scheduled payment. signed_body, signing_hash and signatures then cover this standing order, not the payment:
+  // the envelope has resourceType STANDING_ORDER. Payment has verified that data follows from the order.
+  StandingOrderAuthorization standing_order = 14;
+}
+message StandingOrderAuthorization {
+  string standing_order_id = 1;
+  string content_hash = 2;
+  // Which payment of the schedule this is, from 1, and the day it was due before moving it from a non-working day.
+  int32 number = 3;
+  string nominal_date = 4;
+  obs.payment.v1.StandingOrderData data = 5;
+}
+
+message VerifiedBankSignature {
+  string user_id = 1;
+  string key_id = 2;
+  string certificate_base64 = 3;
+  string signature_base64 = 4;
+  google.protobuf.Timestamp verified_at = 5;
+  // Signature matrix group this person signed for, and the exact bytes covered by the CMS.
+  // One person may sign once for each of several groups. Unset: the CMS covers the request's signed_body.
+  optional string group_id = 6;
+  bytes signed_body = 7;
+}
+message TestBankApproval {
+  string user_id = 1;
+  google.protobuf.Timestamp approved_at = 2;
+  optional string group_id = 3;
+  bytes signed_body = 4;
+}
+
+message SubmitPaymentBankResponse {
+  // True only after the bank accepted the instruction and assigned its identifier.
+  bool accepted = 1;
+  // Nonblank <=255-character identifier, without leading/trailing space or control characters.
+  string bank_payment_id = 2;
+  // Required nonblank <=64-character code for definitive rejection; optional otherwise.
+  // Connector diagnostic code; the payment service exposes its own generic codes.
+  string code = 3;
+  // False means a definitive rejection with a guarantee that the bank did not accept it.
+  // An unknown outcome must be retryable and reconciled using payment_id.
+  bool retryable = 4;
+  // Only when the bank replaced the requested UETR with its own (lowercase UUIDv4).
+  optional string uetr = 5;
+}

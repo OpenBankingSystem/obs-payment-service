@@ -1,0 +1,39 @@
+syntax = "proto3";
+package obs.esign.v1;
+import "google/protobuf/timestamp.proto";
+option java_package = "ua.obs.payment.integration.esignwire";
+option java_multiple_files = true;
+option java_outer_classname = "EsignAuthorizationProtocol";
+
+// Consumer snapshot. Keep package, service/method and field numbers identical to eSign.
+service EsignService {
+  rpc ReadAuthorization(ReadAuthorizationRequest) returns (AuthorizationEvidence);
+}
+message ReadAuthorizationRequest { string client_id = 1; string request_id = 2; }
+message AuthorizationEvidence {
+  string request_id = 1;
+  string client_id = 2;
+  string resource_type = 3;
+  string resource_id = 4;
+  int64 resource_revision = 5;
+  string content_hash = 6;
+  string signing_hash = 7;
+  string state = 8;
+  repeated VerifiedSignature signatures = 9;
+  bytes signed_content = 10;
+  bool test_signing = 11;
+  repeated TestApproval test_approvals = 12;
+  // Set for payments signed by the company's signature matrix: every signature then has its own signed_content.
+  optional string matrix_session_id = 13;
+  int64 matrix_revision = 14;
+}
+message VerifiedSignature {
+  string user_id = 1;
+  string key_id = 2;
+  string certificate_base64 = 3;
+  string signature_base64 = 4;
+  google.protobuf.Timestamp verified_at = 5;
+  optional string group_id = 6;
+  bytes signed_content = 7;
+}
+message TestApproval { string user_id = 1; google.protobuf.Timestamp approved_at = 2; optional string group_id = 3; bytes signed_content = 4; }
