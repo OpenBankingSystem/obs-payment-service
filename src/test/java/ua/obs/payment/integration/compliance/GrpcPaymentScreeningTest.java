@@ -46,6 +46,7 @@ class GrpcPaymentScreeningTest {
 
     @Test void sendsEveryPartyAndLetsOnlyAClearPaymentThrough() throws Exception {
         var answer = new AtomicReference<Object>();
+        var screeningId = new AtomicReference<>(UUID.randomUUID().toString());
         var received = new AtomicReference<ScreenRequest>();
         try (var tls = new TlsTestMaterial()) {
             var server = tls.leaf("server");
@@ -54,7 +55,7 @@ class GrpcPaymentScreeningTest {
                     .trustManager(tls.authority.toFile()).clientAuth(ClientAuth.REQUIRE).build()).addService(new ScreeningServiceGrpc.ScreeningServiceImplBase() {
                 @Override public void screen(ScreenRequest request, StreamObserver<ScreenResponse> observer) {
                     received.set(request);
-                    if (answer.get() instanceof ScreeningStatus status) { observer.onNext(ScreenResponse.newBuilder().setStatus(status).build()); observer.onCompleted(); }
+                    if (answer.get() instanceof ScreeningStatus status) { observer.onNext(ScreenResponse.newBuilder().setStatus(status).setScreeningId(screeningId.get()).build()); observer.onCompleted(); }
                     else observer.onError(((Status) answer.get()).asRuntimeException());
                 }
             }).build().start();
@@ -64,6 +65,11 @@ class GrpcPaymentScreeningTest {
                 assertThat(received.get().getSubjectId()).isEqualTo(PAYMENT.toString());
                 assertThat(received.get().getPartiesList()).extracting(party -> party.getRole() + "|" + party.getName() + "|" + party.getCountry() + "|" + party.getIdentifiersList())
                         .containsExactly("beneficiary|Supplier|DE|[]", "beneficiary_bank|Bank|DE|[COBADEFFXXX]", "actual_payer|Real Payer|UA|[12345678]", "correspondent_1|Chase|US|[CHASUS33]");
+                for (var invalid : List.of("", "not-a-screening", "1-2-3-4-5", new UUID(0, 0).toString())) {
+                    screeningId.set(invalid);
+                    unavailable(screening, swift());
+                }
+                screeningId.set(UUID.randomUUID().toString());
                 for (var stop : List.of(ScreeningStatus.SCREENING_STATUS_REVIEW, ScreeningStatus.SCREENING_STATUS_BLOCKED)) {
                     answer.set(stop);
                     problem(screening, swift(), 409, "PAYMENT_UNDER_REVIEW");

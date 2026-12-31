@@ -9,6 +9,12 @@ import java.util.Set;
 /** Pure instruction validation; authoritative ownership, account and limits checks belong to account service. */
 public final class PaymentRules {
     private static final Set<String> COUNTRIES = Set.of(Locale.getISOCountries());
+    /** Numeric codes that name exactly one currency; a few were shared by a currency and its predecessor. */
+    private static final java.util.Map<String, String> ALPHABETIC = Currency.getAvailableCurrencies().stream()
+            .filter(currency -> currency.getDefaultFractionDigits() >= 0)
+            .collect(java.util.stream.Collectors.groupingBy(Currency::getNumericCodeAsString)).entrySet().stream()
+            .filter(codes -> codes.getValue().size() == 1)
+            .collect(java.util.stream.Collectors.toUnmodifiableMap(java.util.Map.Entry::getKey, codes -> codes.getValue().getFirst().getCurrencyCode()));
     private PaymentRules() { }
 
     public static List<ValidationIssue> validate(PaymentData data, boolean complete) {
@@ -196,8 +202,17 @@ public final class PaymentRules {
             issue(issues, "regulatory.purposeDetails.vat", "DUPLICATE_VAT_DETAILS");
     }
     public static boolean validBic(String bic) { return bic != null && bic.matches("[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?") && COUNTRIES.contains(bic.substring(4,6)); }
+    /** An unknown code stays as it is and is then refused by {@link #validCurrency}. */
+    public static String alphabeticCurrency(String currency) { return currency == null ? null : ALPHABETIC.getOrDefault(currency, currency); }
+    /** Both codes of a currency, for searching stored payments. */
+    public static Set<String> currencyCodes(String currency) {
+        String alphabetic = alphabeticCurrency(currency);
+        var codes = new java.util.HashSet<>(Set.of(alphabetic));
+        ALPHABETIC.forEach((numeric, code) -> { if (code.equals(alphabetic)) codes.add(numeric); });
+        return codes;
+    }
     public static boolean validCurrency(String currency) {
-        if (currency.matches("[0-9]{3}")) return Currency.getAvailableCurrencies().stream().anyMatch(c -> c.getDefaultFractionDigits() >= 0 && c.getNumericCodeAsString().equals(currency));
+        if (currency.matches("[0-9]{3}")) return ALPHABETIC.containsKey(currency);
         try { return currency.matches("[A-Z]{3}") && Currency.getInstance(currency).getDefaultFractionDigits() >= 0; }
         catch (IllegalArgumentException e) { return false; }
     }

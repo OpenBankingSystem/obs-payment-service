@@ -37,7 +37,7 @@ public class DispatchOutboxEntity {
     public void deferChecks(Instant next, String code, Instant now) {
         // No bank request was made. Never exhaust the bank retry budget on a control outage.
         attempts--;
-        retry(next, code, now);
+        pending(next, code, now);
     }
     public UUID getPaymentId() { return paymentId; }
     public boolean isRetryAllowed() { return retryAllowed; }
@@ -47,9 +47,17 @@ public class DispatchOutboxEntity {
     public Instant getLeaseUntil() { return leaseUntil; }
     public String getState() { return state; }
     public void claim(UUID token, Instant until, Instant now) { state = "LEASED"; attempts++; leaseToken = token; leaseUntil = until; updatedAt = now; }
-    public void retry(Instant availableAt, String code, Instant now) { state = "PENDING"; retryAllowed = false; this.availableAt = availableAt; lastCode = code; leaseToken = null; leaseUntil = null; updatedAt = now; }
-    public void requeue(Instant availableAt, Instant now) {
+    public void retry(Instant availableAt, String code, Instant now) {
         reconciliationRequired = true;
+        pending(availableAt, code, now);
+    }
+    /** Attempts are exhausted, but only the bank knows the outcome: keep asking, never send. */
+    public void keepAsking(Instant next, String code, Instant now) {
+        reconciliationRequired = true;
+        pending(next, code, now);
+    }
+    private void pending(Instant availableAt, String code, Instant now) { state = "PENDING"; retryAllowed = false; this.availableAt = availableAt; lastCode = code; leaseToken = null; leaseUntil = null; updatedAt = now; }
+    public void requeue(Instant availableAt, Instant now) {
         attempts = 0; retry(availableAt, null, now);
     }
     public void done(String code, Instant now) { state = "DONE"; retryAllowed = false; lastCode = code; leaseToken = null; leaseUntil = null; updatedAt = now; }

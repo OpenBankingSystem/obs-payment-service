@@ -49,13 +49,21 @@ final class GrpcPaymentScreening implements PaymentScreening, AutoCloseable {
         if (parties.isEmpty()) throw unavailable();
         ScreeningStatus status;
         try {
-            status = ScreeningServiceGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS).screen(ScreenRequest.newBuilder()
-                    .setClientId(clientId.toString()).setSubjectType("PAYMENT").setSubjectId(paymentId.toString()).addAllParties(parties).build()).getStatus();
+            var answer = ScreeningServiceGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS).screen(ScreenRequest.newBuilder()
+                    .setClientId(clientId.toString()).setSubjectType("PAYMENT").setSubjectId(paymentId.toString()).addAllParties(parties).build());
+            status = answer.getStatus();
+            if (status == ScreeningStatus.SCREENING_STATUS_CLEAR) {
+                // A clearance must refer to a recorded screening in the compliance service.
+                var id = UUID.fromString(answer.getScreeningId());
+                if (!id.toString().equals(answer.getScreeningId()) || id.equals(new UUID(0, 0))) throw unavailable();
+                return;
+            }
+        } catch (IllegalArgumentException malformed) {
+            throw unavailable();
         } catch (StatusRuntimeException failure) {
             log.warn("Sanctions screening gave no answer: {}", failure.getStatus().getCode());
             throw unavailable();
         }
-        if (status == ScreeningStatus.SCREENING_STATUS_CLEAR) return;
         if (status == ScreeningStatus.SCREENING_STATUS_REVIEW || status == ScreeningStatus.SCREENING_STATUS_BLOCKED) throw new PaymentProblem(409, "PAYMENT_UNDER_REVIEW");
         throw unavailable();
     }

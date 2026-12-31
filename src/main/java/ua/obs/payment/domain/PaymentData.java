@@ -20,5 +20,15 @@ public record PaymentData(PaymentType type, UUID sourceAccountId, UUID destinati
         this(type, sourceAccountId, destinationAccountId, documentNumber, documentDate, valueDate, amountMinor,
                 currency, purpose, beneficiary, taxes, actualPayer, actualBeneficiary, swift, null);
     }
+    /**
+     * The same instruction with an alphabetic currency code. Limits, fraud history and totals compare codes as text, so
+     * 980 and UAH must not differ. Only for content that is not signed yet: the currency is part of its hash.
+     */
+    public PaymentData withAlphabeticCurrency() {
+        String alphabetic = PaymentRules.alphabeticCurrency(currency);
+        return java.util.Objects.equals(alphabetic, currency) ? this : new PaymentData(type, sourceAccountId, destinationAccountId,
+                documentNumber, documentDate, valueDate, amountMinor, alphabetic, purpose, beneficiary, taxes, actualPayer,
+                actualBeneficiary, swift, regulatory, domestic);
+    }
     public PaymentData { taxes = taxes == null ? List.of() : List.copyOf(taxes); }
 }

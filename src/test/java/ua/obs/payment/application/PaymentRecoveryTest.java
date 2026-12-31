@@ -25,7 +25,7 @@ class PaymentRecoveryTest {
     private final ua.obs.payment.integration.compliance.PaymentScreening screening = mock(ua.obs.payment.integration.compliance.PaymentScreening.class);
     private final PaymentActor actor = new PaymentActor(USER, USER, CLIENT, "secret", "rest");
 
-    @Test void exhaustingTemporaryDispatchAllowsManualRetryOfSameSignedPaymentAndOutbox() {
+    @Test void exhaustedAttemptsLeaveTheOutcomeUnknownAndAllowARepeatedLookupOfTheSamePayment() {
         var payment = payment(); var dispatch = new DispatchOutboxEntity(ID, NOW, NOW, UUID.randomUUID());
         when(payments.lockForDispatch(ID)).thenReturn(Optional.of(payment));
         when(outbox.claimDue(any())).thenReturn(Optional.of(dispatch));
@@ -35,10 +35,11 @@ class PaymentRecoveryTest {
         assertThat(sender.complete(first, BankResult.retry("BANK_UNAVAILABLE"))).isTrue();
         assertThat(payment.getState()).isEqualTo(PaymentState.QUEUED);
         var second = sender.claim().orElseThrow();
+        assertThat(second.reconciliationRequired()).isTrue();
         assertThat(sender.complete(second, BankResult.retry("BANK_UNAVAILABLE"))).isTrue();
-        assertThat(payment.getState()).isEqualTo(PaymentState.FAILED);
-        assertThat(payment.getFailureCode()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED");
-        assertThat(dispatch.isRetryAllowed()).isTrue();
+        assertThat(payment.getState()).isEqualTo(PaymentState.OUTCOME_UNKNOWN);
+        assertThat(payment.getFailureCode()).isNull();
+        assertThat(dispatch.getState()).isEqualTo("PENDING");
         var hash = payment.getContentHash();
         when(payments.existsByIdAndClientId(ID, CLIENT)).thenReturn(true);
         when(payments.lock(ID, CLIENT)).thenReturn(Optional.of(payment));
@@ -51,6 +52,7 @@ class PaymentRecoveryTest {
         assertThat(dispatch.getAttempts()).isZero();
         assertThat(dispatch.getState()).isEqualTo("PENDING");
         assertThat(dispatch.isRetryAllowed()).isFalse();
+        assertThat(dispatch.isReconciliationRequired()).isTrue();
         verify(outbox, never()).save(any());
         verify(screening).requireClear(eq(CLIENT), eq(ID), any());
         verify(access).require(actor, "PAYMENTS_SEND", "SEND", ID.toString());
@@ -97,7 +99,7 @@ class PaymentRecoveryTest {
     }
     private PaymentDispatchStore sender() {
         return new PaymentDispatchStore(outbox, payments, history, codec, Clock.fixed(NOW, ZoneOffset.UTC),
-                Duration.ofSeconds(10), Duration.ZERO, 2, mock(ua.obs.payment.audit.ServiceAudit.class));
+                Duration.ofSeconds(10), Duration.ZERO, 2, Duration.ofMinutes(15), mock(ua.obs.payment.audit.ServiceAudit.class));
     }
     private PaymentEntity payment() {
         var data = new PaymentData(PaymentType.DOMESTIC, USER, null, "PAYMENT", LocalDate.of(2026,10,8), LocalDate.of(2026,10,8), 100L, "UAH", "Services",

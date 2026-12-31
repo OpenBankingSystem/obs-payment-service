@@ -14,4 +14,6 @@ public interface PaymentRisk {
     /** Safe to repeat for the same submission: one decision per payment revision. */
     Assessment assess(Submission submission);
     Assessment current(UUID paymentId, UUID assessmentId);
+    /** Checks the original approved assessment against live blocks, without creating a new assessment. */
+    boolean permitsDispatch(ua.obs.payment.domain.PaymentSnapshot payment, UUID assessmentId);
 }

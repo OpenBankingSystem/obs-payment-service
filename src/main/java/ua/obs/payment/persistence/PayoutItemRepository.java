@@ -11,7 +11,7 @@ public interface PayoutItemRepository extends JpaRepository<PayoutItemEntity, UU
     @Query("select i from PayoutItemEntity i join PaymentEntity p on p.id=i.paymentId where i.batchId=:batch and (:state is null or p.state=:state) order by i.position")
     Slice<PayoutItemEntity> lines(@Param("batch") UUID batchId, @Param("state") PaymentState state, Pageable pageable);
     List<PayoutItemEntity> findByReplacesIn(Collection<UUID> payments);
-    /** Acts of these contractors that are paid or may still be paid. The outcome of a FAILED payment is unknown, so it counts. */
+    /** Acts of these contractors that are paid or may still be paid. A FAILED payment can still be sent again, so it counts. */
     @Query("select i from PayoutItemEntity i join PaymentEntity p on p.id=i.paymentId where i.contractorId in :contractors and i.actNumber in :acts "
             + "and p.state not in (ua.obs.payment.domain.PaymentState.CANCELLED, ua.obs.payment.domain.PaymentState.REJECTED)")
     List<PayoutItemEntity> settling(@Param("contractors") Collection<UUID> contractors, @Param("acts") Collection<String> acts);

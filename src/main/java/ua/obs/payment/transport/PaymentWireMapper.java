@@ -177,6 +177,7 @@ public final class PaymentWireMapper {
             case PAYMENT_STATE_FAILED -> ua.obs.payment.domain.PaymentState.FAILED;
             case PAYMENT_STATE_CANCELLED -> ua.obs.payment.domain.PaymentState.CANCELLED;
             case PAYMENT_STATE_UNDER_REVIEW -> ua.obs.payment.domain.PaymentState.UNDER_REVIEW;
+            case PAYMENT_STATE_OUTCOME_UNKNOWN -> ua.obs.payment.domain.PaymentState.OUTCOME_UNKNOWN;
             case PAYMENT_STATE_UNSPECIFIED, UNRECOGNIZED -> throw invalid();
         };
     }

@@ -39,8 +39,9 @@ public class BackofficePaymentReads {
             if (filter.state() != null) predicates.add(cb.equal(root.get("state"), filter.state()));
             if (filter.type() != null) predicates.add(cb.equal(cb.function("jsonb_extract_path_text", String.class,
                     root.get("instruction"), cb.literal("type")), filter.type().name()));
-            if (filter.currency() != null) predicates.add(cb.equal(cb.function("jsonb_extract_path_text", String.class,
-                    root.get("instruction"), cb.literal("currency")), filter.currency()));
+            // Older signed payments may hold the numeric code of the same currency.
+            if (filter.currency() != null) predicates.add(cb.function("jsonb_extract_path_text", String.class,
+                    root.get("instruction"), cb.literal("currency")).in(PaymentRules.currencyCodes(filter.currency())));
             if (filter.from() != null) predicates.add(cb.greaterThanOrEqualTo(root.get("createdAt"), filter.from()));
             if (filter.to() != null) predicates.add(cb.lessThan(root.get("createdAt"), filter.to()));
             return cb.and(predicates.toArray(Predicate[]::new));

@@ -7,6 +7,7 @@ import io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.NettyChannelBuilder;
 import jakarta.annotation.PreDestroy;
 import java.io.File;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -14,6 +15,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import ua.obs.payment.domain.PaymentProblem;
+import ua.obs.payment.domain.PaymentSnapshot;
+import ua.obs.payment.domain.PaymentData;
 import ua.obs.payment.integration.antifraudwire.*;
 
 /** Fails closed: an unknown status, an error or a missing configuration never lets a payment through. */
@@ -41,14 +44,43 @@ public final class GrpcPaymentRisk implements PaymentRisk {
                 .setClientId(submission.clientId().toString()).setUserId(submission.userId().toString())
                 .setPaymentId(submission.paymentId().toString()).setPaymentRevision(submission.revision()).setContentHash(submission.contentHash())
                 .setRequestedAt(Timestamp.newBuilder().setSeconds(submission.requestedAt().getEpochSecond()).setNanos(submission.requestedAt().getNano()))
-                .setAmountMinor(data.amountMinor()).setCurrency(data.currency()).setPaymentType(data.type().name());
-        // The company's own account is not a counterparty. Foreign identifiers in other formats cannot be matched anyway.
+                .setAmountMinor(data.amountMinor())
+                // Payments signed before the conversion keep a numeric code in their signed content.
+                .setCurrency(ua.obs.payment.domain.PaymentRules.alphabeticCurrency(data.currency())).setPaymentType(data.type().name());
+        beneficiary(data, request::setBeneficiaryAccount, request::setBeneficiaryTaxId);
+        return call(submission.paymentId(), submission.revision(), stub -> stub.assessPaymentRisk(request.build()));
+    }
+
+    private static void beneficiary(PaymentData data, java.util.function.Consumer<String> accountField,
+                                    java.util.function.Consumer<String> taxField) {
         if (data.destinationAccountId() == null && data.beneficiary() != null) {
             var account = data.beneficiary().account(); var taxId = data.beneficiary().taxId();
-            if (account != null && account.matches("[A-Z0-9]{5,34}")) request.setBeneficiaryAccount(account);
-            if (taxId != null && taxId.matches("[0-9]{8,10}")) request.setBeneficiaryTaxId(taxId);
+            if (account != null && account.matches("[A-Z0-9]{5,34}")) accountField.accept(account);
+            if (taxId != null && taxId.matches("[0-9]{8,10}")) taxField.accept(taxId);
         }
-        return call(submission.paymentId(), submission.revision(), stub -> stub.assessPaymentRisk(request.build()));
+    }
+
+    @Override public boolean permitsDispatch(PaymentSnapshot payment, UUID assessmentId) {
+        if (channel == null) throw unavailable();
+        var request = CheckPaymentDispatchRequest.newBuilder().setClientId(payment.clientId().toString())
+                .setPaymentId(payment.id().toString()).setContentHash(payment.contentHash());
+        if (assessmentId != null) request.setAssessmentId(assessmentId.toString());
+        beneficiary(payment.data(), request::setBeneficiaryAccount, request::setBeneficiaryTaxId);
+        try {
+            var answer = PaymentRiskServiceGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS)
+                    .checkPaymentDispatch(request.build());
+            var id = UUID.fromString(answer.getAssessmentId());
+            if (!id.toString().equals(answer.getAssessmentId()) || (assessmentId != null && !assessmentId.equals(id))
+                    || !request.getClientId().equals(answer.getClientId()) || !request.getPaymentId().equals(answer.getPaymentId())
+                    || !request.getContentHash().equals(answer.getContentHash()) || !answer.hasCheckedAt()
+                    || !com.google.protobuf.util.Timestamps.isValid(answer.getCheckedAt())) throw unavailable();
+            var checked = Instant.ofEpochSecond(answer.getCheckedAt().getSeconds(), answer.getCheckedAt().getNanos());
+            var now = Instant.now();
+            if (checked.isBefore(now.minusSeconds(30)) || checked.isAfter(now.plusSeconds(5))) throw unavailable();
+            return answer.getAllowed();
+        } catch (StatusRuntimeException | IllegalArgumentException invalid) {
+            throw unavailable();
+        }
     }
     @Override public Assessment current(UUID paymentId, UUID assessmentId) {
         var result = call(paymentId, null, stub -> stub.getPaymentRiskAssessment(GetPaymentRiskAssessmentRequest.newBuilder()

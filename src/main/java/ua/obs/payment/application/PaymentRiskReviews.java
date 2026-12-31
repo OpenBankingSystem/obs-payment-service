@@ -39,6 +39,10 @@ public class PaymentRiskReviews {
             case PENDING_REVIEW -> {
                 payment.transition(PaymentState.UNDER_REVIEW, now);
                 reviews.save(new RiskReviewEntity(payment.getId(), assessment.id(), now.plus(interval), now));
+                payments.flush();
+                // Bank reports count the held payments that still wait for a decision.
+                auditEvents.outcome(ua.obs.payment.audit.AuditContext.system("payment-risk-review").withClient(payment.getClientId()),
+                        "PAYMENT_REVIEW_STARTED", "UPDATE", "PAYMENT", payment.getId(), payment.getRevision(), "SUCCESS", null);
             }
             case REJECTED -> payment.decline(DECLINED, now);
             case EXPIRED -> payment.decline(EXPIRED, now);

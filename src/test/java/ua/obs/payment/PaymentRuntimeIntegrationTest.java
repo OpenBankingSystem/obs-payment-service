@@ -106,6 +106,8 @@ class PaymentRuntimeIntegrationTest {
     @Autowired PaymentOperations payments;
     @Autowired PaymentReads paymentReads;
     @Autowired PaymentDispatchStore dispatch;
+    @Autowired PaymentCodec dispatchCodec;
+    @Autowired StandingOrders dispatchOrders;
     @Autowired PaymentAccess access;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate sql;
@@ -761,6 +763,7 @@ class PaymentRuntimeIntegrationTest {
         when(risk.assess(any())).thenReturn(risk("CLEARED"), risk("PENDING_REVIEW"), risk("REJECTED"));
         assertThat(batchCommands.run(actor, created.batchId(), BatchCommand.SUBMIT, 0).items()).extracting(BatchStep.Item::state)
                 .containsExactly(PaymentState.QUEUED, PaymentState.UNDER_REVIEW, PaymentState.REJECTED);
+        assertThat(sql.queryForObject("SELECT count(*) FROM payment.audit_outbox WHERE payload::jsonb->>'action'='PAYMENT_REVIEW_STARTED'", Long.class)).as("only the held payment").isEqualTo(1);
         verify(risk, times(3)).assess(any());
         var held = json.readValue(request("GET", "/api/v1/payments/payouts/" + created.batchId() + "/lines?state=UNDER_REVIEW", "valid", null, null).body(), PayoutLinePage.class);
         assertThat(held.lines()).singleElement().satisfies(line -> { assertThat(line.contractorName()).isEqualTo("ФОП Петренко 1"); assertThat(line.reissuable()).isFalse(); });
@@ -781,7 +784,7 @@ class PaymentRuntimeIntegrationTest {
         assertThat(payouts.reissue(actor, "twice", created.batchId(), payout("R2"), List.of(refused.paymentId())).rows().getFirst().issues()).extracting(ValidationIssue::code).containsExactlyInAnyOrder("ACT_ALREADY_PAID", "ALREADY_REISSUED");
 
         dispatch.complete(dispatch.claim().orElseThrow(), new BankResult(true, "BANK-P", "ACCEPTED", false));
-        payments.bankStatus(CLIENT, first.id(), "BANK-P", PaymentState.EXECUTED, "event-P", BANK);
+        payments.bankStatus(CLIENT, first.id(), "BANK-P", PaymentState.EXECUTED, "event-P", BANK, null);
         assertThat(payouts.get(actor, created.batchId()).newRecipients()).isEqualTo(2);
         assertThat(request("GET", "/api/v1/payments/payouts/" + created.batchId(), "other", null, null).statusCode()).isEqualTo(404);
         var manual = batches.create(actor, "plain", "Звичайний", List.of(payments.create(actor, "plain-payment", valid("PLAIN")).id()));
@@ -839,8 +842,8 @@ class PaymentRuntimeIntegrationTest {
     private void execute(PaymentActor actor, String number) {
         var queued = queued(actor, number);
         dispatch.complete(dispatch.claim().orElseThrow(), new BankResult(true, "BANK-" + number, "ACCEPTED", false));
-        payments.bankStatus(CLIENT, queued.id(), "BANK-" + number, PaymentState.EXECUTED, "event-" + number, BANK);
-        payments.bankStatus(CLIENT, queued.id(), "BANK-" + number, PaymentState.EXECUTED, "event-" + number, BANK);
+        payments.bankStatus(CLIENT, queued.id(), "BANK-" + number, PaymentState.EXECUTED, "event-" + number, BANK, null);
+        payments.bankStatus(CLIENT, queued.id(), "BANK-" + number, PaymentState.EXECUTED, "event-" + number, BANK, null);
     }
 
     @Test
@@ -871,7 +874,7 @@ class PaymentRuntimeIntegrationTest {
         var authorized = payments.authorize(CLIENT, id, ready.revision(), ready.contentHash(), "salary-signature", "salary-auth", AUTHORIZER);
         payments.submit(actor, "salary-submit", id, authorized.revision());
         dispatch.complete(dispatch.claim().orElseThrow(), new BankResult(true, "BANK-SALARY", "ACCEPTED", false));
-        payments.bankStatus(CLIENT, id, "BANK-SALARY", PaymentState.EXECUTED, "salary-event", BANK);
+        payments.bankStatus(CLIENT, id, "BANK-SALARY", PaymentState.EXECUTED, "salary-event", BANK, null);
         assertThat(directory.search(actor, "", null, 0, 10).items()).isEmpty();
     }
 
@@ -889,6 +892,178 @@ class PaymentRuntimeIntegrationTest {
         assertThat(dispatch.claim()).isEmpty();
         sql.update("update payment.risk_reviews set next_check_at=now()-interval '1 second' where payment_id=?", held.id());
         return held;
+    }
+
+    @Test
+    void unavailableSanctionsPreventBothAssessmentAndQueueing() {
+        var actor = access.authenticate("valid", "rest");
+        var signed = authorizedPayment(actor, "SCREEN");
+        doThrow(new PaymentProblem(503, "COMPLIANCE_UNAVAILABLE")).when(screening).requireClear(any(), any(), any());
+        assertThatThrownBy(() -> payments.submit(actor, "blocked-submit", signed.id(), signed.revision()))
+                .hasMessage("COMPLIANCE_UNAVAILABLE");
+        assertThat(paymentReads.get(actor, signed.id())).isEqualTo(signed);
+        assertThat(sql.queryForObject("select count(*) from payment.dispatch_outbox", Long.class)).isZero();
+        verifyNoInteractions(risk, bank);
+    }
+
+    private ua.obs.payment.dispatch.PaymentDispatcher worker(PaymentAccess accountService) {
+        return new ua.obs.payment.dispatch.PaymentDispatcher(dispatch, bank, dispatchOrders,
+                screening, risk, accountService, dispatchCodec, Duration.ofMinutes(2), 10000, 1000);
+    }
+
+    private void makeDue() {
+        sql.update("update payment.dispatch_outbox set available_at=now()-interval '1 second' where state='PENDING'");
+    }
+
+    @Test
+    void migrationPreservesPriorReviewsAndRequiresLookupForEveryPossibleLegacySend() {
+        sql.execute("CREATE DATABASE legacy_dispatch");
+        var url = DATABASE.getJdbcUrl().replace("/" + DATABASE.getDatabaseName(), "/legacy_dispatch");
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(url, DATABASE.getUsername(), DATABASE.getPassword())
+                .schemas("payment").defaultSchema("payment");
+        flyway.target("13").load().migrate();
+        var legacy = new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                url, DATABASE.getUsername(), DATABASE.getPassword()));
+        var fresh = UUID.randomUUID(); var manual = UUID.randomUUID(); var pending = UUID.randomUUID();
+        var leased = UUID.randomUUID(); var exhausted = UUID.randomUUID();
+        for (var id : List.of(fresh, manual, pending, leased, exhausted)) {
+            legacy.update("""
+                    insert into payment.payments (payment_id,client_id,created_by,instruction,state,content_hash,authorization_reference,created_at,updated_at)
+                    values (?,?,?,'{}',?,repeat('a',64),'signed',now(),now())
+                    """, id, CLIENT, USER, id.equals(leased) ? "SENDING" : id.equals(exhausted) ? "FAILED" : "QUEUED");
+            legacy.update("insert into payment.dispatch_outbox (payment_id,state,available_at,created_at,updated_at) values (?,'PENDING',now(),now(),now())", id);
+        }
+        legacy.update("insert into payment.risk_reviews values (?,?,now(),now(),now())", fresh, ASSESSMENT);
+        // A manual retry reset attempts before the migration. Only the history still identifies it.
+        legacy.update("""
+                insert into payment.payment_history (payment_id,client_id,from_state,to_state,revision,operation,caller,occurred_at)
+                values (?,?,'FAILED','QUEUED',4,'RETRY','test',now())
+                """, manual, CLIENT);
+        legacy.update("update payment.dispatch_outbox set attempts=1 where payment_id=?", pending);
+        legacy.update("update payment.dispatch_outbox set state='LEASED', lease_token=uuidv7(), lease_until=now() where payment_id=?", leased);
+        legacy.update("update payment.dispatch_outbox set state='DONE', retry_allowed=true where payment_id=?", exhausted);
+        flyway.target("14").load().migrate();
+        assertThat(legacy.queryForList("select payment_id from payment.dispatch_outbox where reconciliation_required", UUID.class))
+                .containsExactlyInAnyOrder(manual, pending, leased, exhausted);
+        assertThat(legacy.queryForList("select payment_id from payment.dispatch_outbox where assessment_id=?", UUID.class, ASSESSMENT))
+                .containsExactly(fresh);
+
+        var definite = UUID.randomUUID();
+        legacy.update("update payment.payments set failure_code='DISPATCH_ATTEMPTS_EXHAUSTED' where payment_id=?", exhausted);
+        legacy.update("""
+                insert into payment.payments (payment_id,client_id,created_by,instruction,state,failure_code,content_hash,authorization_reference,created_at,updated_at)
+                values (?,?,?,'{}','FAILED','BANK_REJECTED',repeat('a',64),'signed',now(),now())
+                """, definite, CLIENT, USER);
+        legacy.update("insert into payment.dispatch_outbox (payment_id,state,available_at,created_at,updated_at) values (?,'DONE',now(),now(),now())", definite);
+        flyway.target("latest").load().migrate();
+        assertThat(legacy.queryForList("select payment_id from payment.payments where state='OUTCOME_UNKNOWN'", UUID.class)).containsExactly(exhausted);
+        assertThat(legacy.queryForObject("select state from payment.dispatch_outbox where payment_id=?", String.class, exhausted)).isEqualTo("PENDING");
+        assertThat(legacy.queryForObject("select state from payment.payments where payment_id=?", String.class, definite)).isEqualTo("FAILED");
+        assertThat(legacy.queryForObject("select operation from payment.payment_history where payment_id=?", String.class, exhausted)).isEqualTo("DISPATCH_UNKNOWN");
+    }
+
+    @Test
+    void preflightOutagesNeverSubmitOrSpendBankAttemptsAndLiveRiskCanVeto() {
+        var actor = access.authenticate("valid", "rest");
+        var payment = queued(actor, "DEFER");
+        var accountService = mock(PaymentAccess.class);
+        var worker = worker(accountService);
+        var prepared = mock(BankGateway.Prepared.class);
+        when(bank.prepare(any(), isNull())).thenReturn(prepared);
+        doThrow(new PaymentProblem(503, "COMPLIANCE_UNAVAILABLE"), new PaymentProblem(409, "PAYMENT_UNDER_REVIEW"))
+                .doNothing().when(screening).requireClear(any(), any(), any());
+        when(risk.permitsDispatch(any(), eq(ASSESSMENT))).thenThrow(new PaymentProblem(503, "SECURITY_REVIEW_UNAVAILABLE"))
+                .thenReturn(false);
+        for (int i = 0; i < 3; i++) {
+            makeDue();
+            worker.dispatch();
+            assertThat(paymentReads.get(actor, payment.id()).state()).isEqualTo(PaymentState.QUEUED);
+            assertThat(sql.queryForObject("select attempts from payment.dispatch_outbox", Integer.class)).isZero();
+            assertThat(sql.queryForObject("select reconciliation_required from payment.dispatch_outbox", Boolean.class)).isFalse();
+        }
+        makeDue();
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, payment.id()).failureCode()).isEqualTo("SECURITY_REVIEW_DECLINED");
+        verify(risk, times(2)).permitsDispatch(any(), eq(ASSESSMENT));
+        verify(accountService, times(4)).requireActiveAccount(CLIENT, payment.data().sourceAccountId(), payment.data().currency());
+        verify(bank, never()).lookup(any());
+        verifyNoInteractions(prepared);
+        assertThat(sql.queryForObject("select count(*) from payment.payment_history where operation='DISPATCH_DEFERRED'", Long.class)).isEqualTo(3);
+    }
+
+    @Test
+    void accountBlockAndChangedInstructionCannotReachTheBank() {
+        var actor = access.authenticate("valid", "rest");
+        var payment = queued(actor, "HOLD");
+        var accounts = mock(PaymentAccess.class);
+        doThrow(new PaymentProblem(403, "ACCOUNT_DENIED")).when(accounts).requireActiveAccount(any(), any(), any());
+        var worker = worker(accounts);
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, payment.id()).state()).isEqualTo(PaymentState.QUEUED);
+        assertThat(sql.queryForObject("select last_code from payment.dispatch_outbox", String.class)).isEqualTo("DISPATCH_ACCOUNT_BLOCKED");
+        assertThat(sql.queryForObject("select attempts from payment.dispatch_outbox", Integer.class)).isZero();
+        sql.update("update payment.payments set instruction=jsonb_set(instruction, '{amountMinor}', '9999999') where payment_id=?", payment.id());
+        makeDue();
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, payment.id()).failureCode()).isEqualTo("CONTENT_HASH_MISMATCH");
+        verify(accounts).requireActiveAccount(CLIENT, payment.data().sourceAccountId(), payment.data().currency());
+        verifyNoInteractions(bank);
+    }
+
+    @Test
+    void lostAcceptanceIsReadOnlyEvenWhenAuthorizationHasSinceChanged() {
+        var actor = access.authenticate("valid", "rest");
+        var payment = queued(actor, "AMBIGUOUS");
+        var worker = worker(mock(PaymentAccess.class));
+        var prepared = mock(BankGateway.Prepared.class);
+        when(bank.prepare(any(), isNull())).thenReturn(prepared);
+        when(risk.permitsDispatch(any(), eq(ASSESSMENT))).thenReturn(true);
+        when(prepared.submit()).thenAnswer(call -> {
+            assertThat(sql.queryForObject("select reconciliation_required from payment.dispatch_outbox", Boolean.class)).isTrue();
+            throw new IllegalStateException("outcome unknown");
+        });
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, payment.id()).state()).isEqualTo(PaymentState.QUEUED);
+        doThrow(new PaymentProblem(409, "PAYMENT_UNDER_REVIEW")).when(screening).requireClear(any(), any(), any());
+        when(bank.lookup(any())).thenReturn(BankLookup.Status.UNKNOWN, new BankLookup.Accepted("BANK-SAME", null));
+        makeDue(); worker.dispatch();
+        assertThat(paymentReads.get(actor, payment.id()).state()).isEqualTo(PaymentState.QUEUED);
+        makeDue(); worker.dispatch();
+        var result = paymentReads.get(actor, payment.id());
+        assertThat(result.state()).isEqualTo(PaymentState.IN_BANK);
+        assertThat(result.bankPaymentId()).isEqualTo("BANK-SAME");
+        verify(prepared).submit();
+        verify(bank, times(2)).lookup(argThat(value -> value.id().equals(payment.id()) && value.contentHash().equals(payment.contentHash())));
+        verify(risk).permitsDispatch(any(), eq(ASSESSMENT));
+    }
+
+    @Test
+    void expiredLeaseBeforeSendingIsFencedAndAfterSendingRequiresProofAndNewChecks() {
+        var actor = access.authenticate("valid", "rest");
+        var payment = queued(actor, "LEASE-FENCE");
+        var old = dispatch.claim().orElseThrow();
+        sql.update("update payment.dispatch_outbox set lease_until = now() - interval '1 second'");
+        assertThat(dispatch.startSubmission(old)).isEmpty();
+        var current = dispatch.claim().orElseThrow();
+        var sent = dispatch.startSubmission(current).orElseThrow();
+        assertThat(dispatch.startSubmission(current)).isEmpty();
+        assertThat(sent.leaseToken()).isNotEqualTo(current.leaseToken());
+        sql.update("update payment.dispatch_outbox set lease_until = now() - interval '1 second'");
+        var worker = worker(mock(PaymentAccess.class));
+        when(bank.lookup(any())).thenReturn(BankLookup.Status.NOT_ACCEPTED);
+        var prepared = mock(BankGateway.Prepared.class);
+        when(bank.prepare(any(), isNull())).thenReturn(prepared);
+        when(prepared.submit()).thenReturn(new BankResult(true, "BANK-NEW", "BANK_ACCEPTED", false));
+        when(risk.permitsDispatch(any(), eq(ASSESSMENT))).thenReturn(true);
+        clearInvocations(screening);
+        worker.dispatch();
+        var order = inOrder(bank, screening, risk, prepared);
+        order.verify(bank).lookup(any());
+        order.verify(screening).requireClear(eq(CLIENT), eq(payment.id()), any());
+        order.verify(risk).permitsDispatch(any(), eq(ASSESSMENT));
+        order.verify(prepared).submit();
+        assertThat(paymentReads.get(actor, payment.id()).bankPaymentId()).isEqualTo("BANK-NEW");
+        assertThat(dispatch.complete(sent, new BankResult(true, "STALE", null, false))).isFalse();
     }
 
     @Test
@@ -955,7 +1130,7 @@ class PaymentRuntimeIntegrationTest {
         sql.update("update payment.dispatch_outbox set attempts=8 where payment_id=?", original.id());
         assertThat(dispatch.complete(claim, BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"))).isTrue();
         var failed = paymentReads.get(actor, original.id());
-        assertThat(failed.failureCode()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED");
+        assertThat(failed.state()).isEqualTo(PaymentState.OUTCOME_UNKNOWN);
         sourceAllowed = false;
         assertThatThrownBy(() -> payments.retry(actor, "recovery-denied", original.id(), failed.revision())).isInstanceOf(PaymentProblem.class);
         sourceAllowed = true;
@@ -964,15 +1139,97 @@ class PaymentRuntimeIntegrationTest {
         assertThat(retried.contentHash()).isEqualTo(original.contentHash());
         assertThat(retried.authorizationReference()).isEqualTo(original.authorizationReference());
         assertThat(sql.queryForObject("select count(*) from payment.dispatch_outbox where payment_id=?", Long.class, original.id())).isEqualTo(1);
-        var second = dispatch.claim().orElseThrow();
-        assertThat(second.payment().id()).isEqualTo(original.id());
-        dispatch.complete(second, new BankResult(true, "RECOVERED-ACCEPTANCE", "BANK_ACCEPTED", false));
+        assertThat(sql.queryForObject("select assessment_id from payment.dispatch_outbox", UUID.class)).isEqualTo(ASSESSMENT);
+        when(bank.lookup(any())).thenReturn(BankLookup.Status.UNKNOWN, new BankLookup.Accepted("RECOVERED-ACCEPTANCE", null));
+        var worker = worker(mock(PaymentAccess.class));
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, original.id()).state()).isEqualTo(PaymentState.QUEUED);
+        makeDue();
+        worker.dispatch();
+        assertThat(paymentReads.get(actor, original.id()).bankPaymentId()).isEqualTo("RECOVERED-ACCEPTANCE");
+        verify(bank, times(2)).lookup(argThat(snapshot -> snapshot.id().equals(original.id())));
+        verify(bank, never()).prepare(any(), any());
+        verify(risk, never()).permitsDispatch(any(), any());
         var rejected = queued(actor, "PERMANENT");
         dispatch.complete(dispatch.claim().orElseThrow(), new BankResult(false, null, "BANK_REJECTED", false));
         var permanent = paymentReads.get(actor, rejected.id());
         assertThat(permanent.state()).isEqualTo(PaymentState.FAILED);
         assertThatThrownBy(() -> payments.retry(actor, "permanent-retry", rejected.id(), permanent.revision()))
                 .isInstanceOfSatisfying(PaymentProblem.class, e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_RETRYABLE"));
+    }
+
+    /** Sends the payment, loses the answer and uses up every attempt. */
+    private PaymentSnapshot outcomeUnknown(PaymentActor actor, String name) {
+        var original = queued(actor, name);
+        var live = dispatch.startSubmission(dispatch.claim().orElseThrow()).orElseThrow();
+        sql.update("update payment.dispatch_outbox set attempts=8 where payment_id=?", original.id());
+        assertThat(dispatch.complete(live, BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"))).isTrue();
+        var unknown = paymentReads.get(actor, original.id());
+        assertThat(unknown.state()).isEqualTo(PaymentState.OUTCOME_UNKNOWN);
+        assertThat(unknown.failureCode()).isNull();
+        return unknown;
+    }
+
+    @Test
+    void lostAnswersAreLookedUpUntilTheBankDecidesAndNeverResent() {
+        var actor = access.authenticate("valid", "rest");
+        var worker = worker(mock(PaymentAccess.class));
+        var unknown = outcomeUnknown(actor, "LOST");
+        assertThat(dispatch.claim()).as("waits before the next lookup").isEmpty();
+        assertThatThrownBy(() -> payments.cancel(actor, "lost-cancel", unknown.id(), unknown.revision())).hasMessage("INVALID_PAYMENT_STATE");
+        when(bank.lookup(any())).thenReturn(BankLookup.Status.UNKNOWN);
+        for (int i = 0; i < 12; i++) { makeDue(); worker.dispatch(); }
+        assertThat(paymentReads.get(actor, unknown.id())).as("lookups change nothing the customer sees").isEqualTo(unknown);
+        when(bank.lookup(any())).thenReturn(new BankLookup.Accepted("LATE-ID", null));
+        makeDue(); worker.dispatch();
+        assertThat(paymentReads.get(actor, unknown.id()).state()).isEqualTo(PaymentState.IN_BANK);
+        assertThat(paymentReads.get(actor, unknown.id()).bankPaymentId()).isEqualTo("LATE-ID");
+
+        var refused = outcomeUnknown(actor, "NEVER-TAKEN");
+        when(bank.lookup(any())).thenReturn(BankLookup.Status.NOT_ACCEPTED);
+        makeDue(); worker.dispatch();
+        var failed = paymentReads.get(actor, refused.id());
+        assertThat(failed.state()).isEqualTo(PaymentState.FAILED);
+        assertThat(failed.failureCode()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED");
+        makeDue(); worker.dispatch();
+        verify(bank, never()).prepare(any(), any());
+        assertThat(payments.retry(actor, "sure-now", refused.id(), failed.revision()).state()).isEqualTo(PaymentState.QUEUED);
+    }
+
+    @Test
+    void crashAfterTheLastSubmissionAlsoLeavesTheOutcomeUnknown() {
+        var actor = access.authenticate("valid", "rest");
+        var payment = queued(actor, "CRASH");
+        dispatch.startSubmission(dispatch.claim().orElseThrow()).orElseThrow();
+        sql.update("update payment.dispatch_outbox set attempts=8, lease_until=now()-interval '1 second'");
+        assertThat(dispatch.claim()).isEmpty();
+        assertThat(paymentReads.get(actor, payment.id()).state()).isEqualTo(PaymentState.OUTCOME_UNKNOWN);
+        assertThat(dispatch.claim()).as("then it is looked up").isPresent();
+    }
+
+    @Test
+    void lateBankReportIsAcceptedOnlyForTheExactPaymentThatWasSent() {
+        var actor = access.authenticate("valid", "rest");
+        var unknown = outcomeUnknown(actor, "LATE");
+        assertThatThrownBy(() -> payments.bankStatus(CLIENT, unknown.id(), "BANK-LATE", PaymentState.EXECUTED, "late", BANK, null)).hasMessage("BANK_PAYMENT_ID_MISMATCH");
+        assertThatThrownBy(() -> payments.bankStatus(CLIENT, unknown.id(), "BANK-LATE", PaymentState.EXECUTED, "late", BANK, "b".repeat(64))).hasMessage("CONTENT_HASH_MISMATCH");
+        assertThatThrownBy(() -> payments.bankStatus(OTHER_CLIENT, unknown.id(), "BANK-LATE", PaymentState.EXECUTED, "late", BANK, unknown.contentHash())).hasMessage("PAYMENT_NOT_FOUND");
+        var executed = payments.bankStatus(CLIENT, unknown.id(), "BANK-LATE", PaymentState.EXECUTED, "late", BANK, unknown.contentHash());
+        assertThat(executed.state()).isEqualTo(PaymentState.EXECUTED);
+        assertThat(payments.bankStatus(CLIENT, unknown.id(), "BANK-LATE", PaymentState.EXECUTED, "late", BANK, unknown.contentHash())).isEqualTo(executed);
+        assertThat(paymentReads.history(actor, unknown.id(), 0, 20)).extracting(PaymentHistory::operation).contains("DISPATCH_UNKNOWN", "BANK_ACCEPTANCE", "BANK_STATUS");
+        makeDue();
+        assertThat(dispatch.claim()).as("nothing is sent or looked up again").isEmpty();
+
+        // The report overtakes the reply: the worker's own late answer must not undo it.
+        var racing = queued(actor, "RACE");
+        var live = dispatch.startSubmission(dispatch.claim().orElseThrow()).orElseThrow();
+        assertThat(payments.bankStatus(CLIENT, racing.id(), "BANK-RACE", PaymentState.EXECUTED, "race", BANK, racing.contentHash()).state()).isEqualTo(PaymentState.EXECUTED);
+        assertThat(dispatch.complete(live, BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"))).isFalse();
+
+        var unsent = queued(actor, "UNSENT");
+        assertThatThrownBy(() -> payments.bankStatus(CLIENT, unsent.id(), "BANK-UNSENT", PaymentState.EXECUTED, "unsent", BANK, unsent.contentHash()))
+                .as("the bank cannot know a payment that was never sent").hasMessage("BANK_PAYMENT_ID_MISMATCH");
     }
 
     @Test
@@ -982,6 +1239,10 @@ class PaymentRuntimeIntegrationTest {
         var numeric = new PaymentData(normal.type(), normal.sourceAccountId(), null, normal.documentNumber(), normal.documentDate(),
                 normal.valueDate(), normal.amountMinor(), "980", normal.purpose(), normal.beneficiary(), List.of(), null, null, null);
         var created = payments.create(actor, "numeric", numeric);
+        assertThat(created.data().currency()).isEqualTo("UAH");
+        assertThat(payments.create(actor, "numeric", numeric).id()).as("the same request again").isEqualTo(created.id());
+        assertThat(payments.replace(actor, "numeric-replace", created.id(), created.revision(), numeric).data().currency()).isEqualTo("UAH");
+        created = paymentReads.get(actor, created.id());
         assertThat(paymentReads.validate(actor, created.id(), created.revision()).valid()).isTrue();
         assertThat(checkedCurrency).isEqualTo("UAH");
         var original = queued(actor, "WORKERS");
@@ -991,6 +1252,25 @@ class PaymentRuntimeIntegrationTest {
             assertThat(claimed.stream().filter(Optional::isPresent).count()).isEqualTo(1);
             assertThat(claimed.stream().filter(Optional::isPresent).findFirst().orElseThrow().orElseThrow().payment().id()).isEqualTo(original.id());
         }
+    }
+
+    @Test
+    void draftSavedWithANumericCurrencyIsConvertedBeforeItIsSigned() {
+        var actor = access.authenticate("valid", "rest");
+        var draft = payments.create(actor, "old-draft", valid("OLD-NUMERIC"));
+        sql.update("UPDATE payment.payments SET instruction = jsonb_set(instruction, '{currency}', '\"980\"'), content_hash = repeat('0', 64) WHERE payment_id = ?", draft.id());
+        assertThat(paymentReads.get(actor, draft.id()).data().currency()).isEqualTo("980");
+        var ready = payments.ready(actor, "old-ready", draft.id(), draft.revision());
+        assertThat(ready.data().currency()).isEqualTo("UAH");
+        assertThat(ready.contentHash()).as("the hash covers the converted content").isEqualTo(draft.contentHash());
+
+        var order = orders.create(actor, "numeric-order", "Оренда", numeric(rent(3)));
+        assertThat(order.data().payment().currency()).isEqualTo("UAH");
+    }
+    private static StandingOrderData numeric(StandingOrderData order) {
+        var p = order.payment();
+        return new StandingOrderData(new PaymentData(p.type(), p.sourceAccountId(), p.destinationAccountId(), p.documentNumber(), p.documentDate(), p.valueDate(), p.amountMinor(),
+                "980", p.purpose(), p.beneficiary(), p.taxes(), p.actualPayer(), p.actualBeneficiary(), p.swift(), p.regulatory(), p.domestic()), order.schedule());
     }
 
     @Test

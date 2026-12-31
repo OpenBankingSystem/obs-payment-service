@@ -26,7 +26,7 @@ final class ImportedPayment {
         for (String column : REQUIRED.get(type)) if (row.get(column) == null) issues.add(new ValidationIssue(column, "REQUIRED"));
         String currency = row.get("currency") == null ? "UAH" : row.get("currency").toUpperCase(Locale.ROOT);
         if (!PaymentRules.validCurrency(currency)) { issues.add(new ValidationIssue("currency", "INVALID_CURRENCY")); return; }
-        if (currency.matches("[0-9]{3}")) currency = Currency.getAvailableCurrencies().stream().filter(alphaFor(currency)).findFirst().orElseThrow().getCurrencyCode();
+        currency = PaymentRules.alphabeticCurrency(currency);
         var payer = account(accounts, row, "payeriban", currency);
         var documentDate = date(row, "documentdate", issues); var valueDate = row.get("valuedate") == null ? documentDate : date(row, "valuedate", issues);
         Long amount = amount(row.get("amount"), Currency.getInstance(currency).getDefaultFractionDigits(), issues);
@@ -82,7 +82,6 @@ final class ImportedPayment {
         if (swift != null && swift.chargeBearer() == null) absent.add("swift.chargeBearer");
         for (var issue : PaymentRules.validate(data, true)) if (!(issue.code().equals("REQUIRED") && absent.contains(issue.field()))) issues.add(issue);
     }
-    private static java.util.function.Predicate<Currency> alphaFor(String numeric) { return currency -> currency.getNumericCodeAsString().equals(numeric); }
 
     /** Fills only what the file left out, and only when the directory leaves no choice between recipients. */
     private static Optional<BeneficiaryDetails> saved(Function<String, List<BeneficiaryDetails>> directory, String account, String taxId, String bic) {

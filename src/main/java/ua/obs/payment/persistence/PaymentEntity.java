@@ -47,6 +47,9 @@ public class PaymentEntity {
     public void transition(PaymentState next, Instant now) { state = next; updatedAt = now; failureCode = null; }
     public void authorize(String reference, Instant now) { authorizationReference = reference; transition(PaymentState.AUTHORIZED, now); }
     public void sent(String bankId, Instant now) { bankPaymentId = bankId; transition(PaymentState.IN_BANK, now); }
+    public void unknown(Instant now) { transition(PaymentState.OUTCOME_UNKNOWN, now); }
+    /** The only failure after which the same payment may be sent again: the bank certainly did not take it. */
+    public boolean sendingExhausted() { return state == PaymentState.FAILED && "DISPATCH_ATTEMPTS_EXHAUSTED".equals(failureCode); }
     public void reject(Instant now) { transition(PaymentState.REJECTED, now); failureCode = "BANK_REJECTED"; }
     public void decline(String code, Instant now) { transition(PaymentState.REJECTED, now); failureCode = code; }
     public void fail(String code, Instant now) { transition(PaymentState.FAILED, now); failureCode = code; }

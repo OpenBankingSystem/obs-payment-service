@@ -1,9 +1,16 @@
+# Workload certificate for Kafka. KafkaTransportPolicy in obs-tls refuses a plaintext broker outside dev, test and local.
+kafka:
+  identity:
+    certificate: ${PAYMENT_TLS_CERTIFICATE:}
+    private-key: ${PAYMENT_TLS_PRIVATE_KEY:}
+    ca: ${PAYMENT_TLS_CA:}
 spring:
   kafka:
     bootstrap-servers: ${AUDIT_KAFKA_BOOTSTRAP_SERVERS:kafka:9092}
     properties:
       ssl.protocol: TLSv1.3
       ssl.enabled.protocols: TLSv1.3
+      security.protocol: ${PAYMENT_KAFKA_SECURITY_PROTOCOL:${kafka.transport.default-protocol}}
   application:
     name: obs-payment-service
   threads:
@@ -142,6 +149,8 @@ payment:
     poll-interval-ms: ${PAYMENT_DISPATCH_POLL_INTERVAL_MS:1000}
     lease-duration: PT2M
     max-attempts: 8
+    # How often the bank is asked about a payment whose outcome is unknown after all attempts.
+    reconcile-delay: ${PAYMENT_DISPATCH_RECONCILE_DELAY:PT15M}
   operation-events:
     relay-enabled: ${PAYMENT_OPERATION_EVENTS_RELAY_ENABLED:true}
     topic: ${PAYMENT_OPERATION_EVENTS_TOPIC:obs.payment.account-operations.v1}

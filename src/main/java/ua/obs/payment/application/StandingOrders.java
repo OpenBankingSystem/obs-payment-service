@@ -30,8 +30,9 @@ public class StandingOrders {
         this.days = days; this.codec = codec; this.locks = locks; this.clock = clock; this.auditEvents = auditEvents;
     }
     @ua.obs.payment.audit.AuditAttempt(action="STANDING_ORDER_CREATED", operation="CREATE", resourceType="STANDING_ORDER")
-    public StandingOrder create(PaymentActor actor, String key, String name, StandingOrderData data) {
+    public StandingOrder create(PaymentActor actor, String key, String name, StandingOrderData submitted) {
         require(actor, "PAYMENTS_CREATE", "CREATE"); PaymentRequests.requireKey(key);
+        var data = alphabetic(submitted);
         String title = PaymentBatches.name(name); structural(data); String hash = codec.hash(data);
         locks.lock("standing-order:" + actor.clientId() + ":" + actor.userId() + ":" + key);
         var existing = orders.findByClientIdAndCreatedByAndRequestKey(actor.clientId(), actor.userId(), key);
@@ -42,17 +43,25 @@ public class StandingOrders {
         return changed(orders.saveAndFlush(new StandingOrderEntity(actor.clientId(), actor.userId(), key, title, codec.json(data), hash, clock.instant())), "STANDING_ORDER_CREATED", "CREATE", actor.auditCaller());
     }
     @ua.obs.payment.audit.AuditAttempt(action="STANDING_ORDER_REPLACED", operation="UPDATE", resourceType="STANDING_ORDER", resourceIndex=1)
-    public StandingOrder replace(PaymentActor actor, UUID id, long revision, String name, StandingOrderData data) {
+    public StandingOrder replace(PaymentActor actor, UUID id, long revision, String name, StandingOrderData submitted) {
+        var data = alphabetic(submitted);
         require(actor, "PAYMENTS_CREATE", "CREATE"); structural(data);
         var order = locked(actor.clientId(), id, revision, StandingOrderState.DRAFT);
         order.replace(PaymentBatches.name(name), codec.json(data), codec.hash(data), clock.instant());
         return changed(order, "STANDING_ORDER_REPLACED", "UPDATE", actor.auditCaller());
     }
+    private static StandingOrderData alphabetic(StandingOrderData data) {
+        return data == null || data.payment() == null ? data : new StandingOrderData(data.payment().withAlphabeticCurrency(), data.schedule());
+    }
     /** Fixes the content for signing. */
     @ua.obs.payment.audit.AuditAttempt(action="STANDING_ORDER_READY", operation="UPDATE", resourceType="STANDING_ORDER", resourceIndex=1)
     public StandingOrder ready(PaymentActor actor, UUID id, long revision) {
         require(actor, "PAYMENTS_CREATE", "CREATE");
-        var order = locked(actor.clientId(), id, revision, StandingOrderState.DRAFT); usable(actor, order);
+        var order = locked(actor.clientId(), id, revision, StandingOrderState.DRAFT);
+        // As for a payment: a draft with a numeric code from before the conversion.
+        var stored = codec.standingOrder(order.getInstruction()); var data = alphabetic(stored);
+        if (!data.equals(stored)) order.replace(order.getName(), codec.json(data), codec.hash(data), clock.instant());
+        usable(actor, order);
         if (codec.standingOrder(order.getInstruction()).schedule().startDate().isBefore(days.today()))
             throw new PaymentValidationProblem(List.of(new ValidationIssue("schedule.startDate", "IN_THE_PAST")));
         order.transition(StandingOrderState.READY, clock.instant());

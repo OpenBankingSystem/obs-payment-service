@@ -125,7 +125,7 @@ Account-service вже має `GET /api/v1/accounts/carousel?active=true&currenc
 }
 ```
 
-Чернетка може містити лише type. Для ready обов'язкові sourceAccountId, documentNumber (до 35 символів), documentDate, valueDate >= documentDate, amountMinor >0, currency і purpose (до 420 символів). Для DOMESTIC/INSTANT валюта UAH/980, для DOMESTIC_FX/SWIFT — інша. INTERNAL потребує destinationAccountId іншого активного власного рахунку в тій же валюті. Поля destinationAccountId та swift дозволені тільки відповідним типам.
+Чернетка може містити лише type. Для ready обов'язкові sourceAccountId, documentNumber (до 35 символів), documentDate, valueDate >= documentDate, amountMinor >0, currency і purpose (до 420 символів). Числовий код валюти приймається, але зберігається й підписується літерний (`980` → `UAH`). Для DOMESTIC/INSTANT валюта UAH, для DOMESTIC_FX/SWIFT — інша. INTERNAL потребує destinationAccountId іншого активного власного рахунку в тій же валюті. Поля destinationAccountId та swift дозволені тільки відповідним типам.
 
 DOMESTIC/INSTANT/DOMESTIC_FX потребують beneficiary account/name/taxId/bankCode/bankName/type. UA IBAN перевіряється за checksum; MFO має збігатися з IBAN. Податковий блок доступний гривневим платежам: code із трьох цифр, additionalInfo, amountMinor, notification, taxType, account, budgetCode. actualPayer і actualBeneficiary використовують модель Party: name, taxId, type, country, identificationScheme та структуровану адресу country/region/city/street/building/room/postalCode. Країни — ISO alpha-2; legacy числові країни перетворює конектор.
 
@@ -151,7 +151,7 @@ SWIFT потребує beneficiary account/name/country/address bankName і swif
 
 Окремий authorizer workload викликає AuthorizePayment з client_id, payment_id, expected_revision поточного READY, content_hash, authorization_reference та idempotency_key. Результат AUTHORIZED має нову lifecycle revision, а content hash лишається тим самим. Звичайний делегований workload цей RPC викликати не може.
 
-Окремий bank updater викликає UpdateBankStatus з client_id/payment_id/bank_payment_id/state/event_id. Дозволені EXECUTED/REJECTED із IN_BANK; інший банківський ідентифікатор, регрес стану та повтор event_id з іншими даними відхиляються. Callback, що надійшов до фіксації IN_BANK, потрібно повторити після завершення submit-конектора.
+Окремий bank updater викликає UpdateBankStatus з client_id/payment_id/bank_payment_id/state/event_id і `content_hash`. Стан `OUTCOME_UNKNOWN` означає, що відповідь банку втрачено і гроші могли піти: **не створюйте такий платіж повторно**, сервіс уточнює результат сам. Подія з `content_hash` приймається й тоді, коли прийняття платежу банком ще не збережено. Дозволені EXECUTED/REJECTED із IN_BANK; інший банківський ідентифікатор, регрес стану та повтор event_id з іншими даними відхиляються. Callback, що надійшов до фіксації IN_BANK, потрібно повторити після завершення submit-конектора.
 
 ## Помилки
 

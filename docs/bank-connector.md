@@ -41,7 +41,22 @@ For a bank HTTP endpoint that consumes this signed JSON, send `signed_body` dire
 
 The connector must permanently deduplicate by `payment_id`. Persist the exact instruction identity before submission, reject reuse of an ID with changed content, and return the same bank identifier for duplicates. Resolve ambiguous timeouts against that permanent identifier before sending again. Expiring cache entries, transport request IDs and per-attempt IDs are insufficient deduplication keys. Payment dispatch can retry after a timeout, process restart or worker lease recovery.
 
-Reconciliation uses the exact original `payment_id`; a retry must never create a new payment ID or bank submission key. If dispatch exhausts automatic attempts while the outcome remains unknown, retain the connector's permanent deduplication/reconciliation record. `RetryPayment` requeues the same authorized instruction and connector ID for reconciliation. The connector first returns the previously accepted bank ID if one exists; otherwise it proves non-acceptance before submitting that original instruction. Lifecycle revision changes caused by recovery do not change the content hash or authorization reference: exclude lifecycle revision from deduplication equality checks. Operational recovery must not copy an ambiguous payment into a new payment or expire its deduplication record.
+## Reconciliation
+
+Before each actual `SubmitPaymentBank` the dispatcher commits a reconciliation marker and rotates its lease token. Recovery after a lost reply, crash in that window, retryable result or manual `RetryPayment` starts with the read-only `LookupPaymentBank` RPC. It must never initiate a payment. Echo the exact `payment_id`, `client_id` and `content_hash` from the request. Keep the permanent submission key across lifecycle revisions and restarts.
+
+| Lookup status | Connector guarantee and action in OBS |
+| --- | --- |
+| `ACCEPTED` | Return the original valid bank ID and any assigned SWIFT UETR. OBS records acceptance without sending a second instruction. |
+| `NOT_ACCEPTED` | The bank guarantees that no prior attempt was accepted or can still be accepted, including delayed requests. Only this status permits a new submission with the same key after fresh controls. |
+| `REJECTED` | Definitive refusal. OBS stops sending. |
+| `UNKNOWN` | Acceptance remains possible. OBS retries the lookup with backoff, then every `PAYMENT_DISPATCH_RECONCILE_DELAY` (15 minutes by default) for as long as it takes. |
+
+Omit bank ID and UETR for every status except `ACCEPTED`. A missing record, an unimplemented RPC, any gRPC error, malformed response or identity mismatch remains unknown. Preserve reconciliation records after automatic retries are exhausted.
+
+After `max-attempts` without an answer the payment becomes `OUTCOME_UNKNOWN`, not `FAILED`: the money may have moved. Lookups go on, and the history and audit record `DISPATCH_UNKNOWN`. Staff find such payments in Backoffice by this state and should ask the bank. A late `NOT_ACCEPTED` makes the payment `FAILED` with `DISPATCH_ATTEMPTS_EXHAUSTED`; it is never sent automatically so much later, only by `RetryPayment`. `RetryPayment` on `OUTCOME_UNKNOWN` repeats the lookup at once and sends again only after `NOT_ACCEPTED`. Use it on the existing instruction. Never copy an ambiguous transfer into a new payment.
+
+## Instruction mapping
 
 | Payment type | Legacy bank instruction | Legacy sender method |
 | --- | --- | --- |
@@ -57,7 +72,7 @@ An accepted response requires a nonblank bank identifier of at most 255 characte
 
 The service exposes its own generic codes: `BANK_ACCEPTED`, `BANK_REJECTED`, `BANK_CONNECTOR_RETRYABLE`, `BANK_CONNECTOR_UNAVAILABLE`, `INVALID_BANK_CONNECTOR_RESPONSE`, retryable `SIGNING_EVIDENCE_UNAVAILABLE`, and definitive `INVALID_SIGNING_EVIDENCE` / `TEST_SIGNING_DISABLED`. It does not expose or log the connector's diagnostic code or gRPC error text. gRPC `INVALID_ARGUMENT`, `FAILED_PRECONDITION` and `OUT_OF_RANGE` are definitive `BANK_REJECTED`; transport, deadline and authentication failures are retryable. The connector must use those definitive statuses only after establishing non-acceptance.
 
-Deliver terminal bank outcomes through `obs.payment.v1.PaymentService/UpdateBankStatus` using the separately allowlisted bank-update workload, original client/payment IDs, persisted bank ID and a stable event ID. Keep a durable status-event outbox and retry delivery until acknowledged. A bank callback can arrive before acceptance has been persisted locally; a state/bank-ID conflict then means delivery must be retried, rather than dropping the event. Replays with the same event ID and content are idempotent. Event IDs and accepted payment deduplication records must survive service restarts.
+Deliver terminal bank outcomes through `obs.payment.v1.PaymentService/UpdateBankStatus` using the separately allowlisted bank-update workload, original client/payment IDs, persisted bank ID and a stable event ID. Keep a durable status-event outbox and retry delivery until acknowledged. **Always send `content_hash`** from the original `SubmitPaymentBankRequest`: with it the event is accepted even when the reply to the submission was lost, because it proves which instruction the bank took. Without it, a callback that arrives before acceptance has been persisted gets a state/bank-ID conflict; delivery must then be retried, rather than dropping the event. Replays with the same event ID and content are idempotent. Event IDs and accepted payment deduplication records must survive service restarts.
 
 ## SWIFT tracking
 

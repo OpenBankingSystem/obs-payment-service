@@ -309,9 +309,9 @@ public final class GrpcPaymentAccess implements PaymentAccess {
     }
 
     private static String alphaCurrency(String currency) {
-        if (currency.matches("[0-9]{3}")) return java.util.Currency.getAvailableCurrencies().stream()
-                .filter(c -> c.getNumericCodeAsString().equals(currency)).findFirst().orElseThrow(() -> new PaymentProblem(400, "INVALID_CURRENCY")).getCurrencyCode();
-        return currency;
+        String alphabetic = ua.obs.payment.domain.PaymentRules.alphabeticCurrency(currency);
+        if (alphabetic.matches("[0-9]{3}")) throw new PaymentProblem(400, "INVALID_CURRENCY");
+        return alphabetic;
     }
     private static UUID identifier(String value) {
         UUID id = UUID.fromString(value);

@@ -42,7 +42,11 @@ import ua.obs.payment.domain.PaymentSnapshot;
 import ua.obs.payment.domain.PaymentState;
 import ua.obs.payment.domain.PaymentType;
 import ua.obs.payment.domain.TaxInfo;
+import ua.obs.payment.integration.BankLookup;
 import ua.obs.payment.integration.BankResult;
+import ua.obs.payment.integration.bankwire.BankLookupStatus;
+import ua.obs.payment.integration.bankwire.LookupPaymentBankRequest;
+import ua.obs.payment.integration.bankwire.LookupPaymentBankResponse;
 import ua.obs.payment.integration.bankwire.PaymentBankConnectorGrpc;
 import ua.obs.payment.integration.bankwire.SubmitPaymentBankRequest;
 import ua.obs.payment.integration.bankwire.SubmitPaymentBankResponse;
@@ -66,6 +70,8 @@ class GrpcBankGatewayTest {
     final AtomicReference<AuthorizationEvidence> evidence = new AtomicReference<>();
     final AtomicReference<SubmitPaymentBankRequest> captured = new AtomicReference<>();
     final AtomicReference<SubmitPaymentBankResponse> response = new AtomicReference<>();
+    final AtomicReference<LookupPaymentBankRequest> lookupRequest = new AtomicReference<>();
+    final AtomicReference<LookupPaymentBankResponse> lookupResponse = new AtomicReference<>();
     final AtomicReference<Status> failure = new AtomicReference<>();
     final AtomicBoolean neverRespond = new AtomicBoolean();
     final AtomicBoolean acceptThenLoseResponse = new AtomicBoolean();
@@ -90,6 +96,14 @@ class GrpcBankGatewayTest {
                         serverCertificate.certificate().toFile(), serverCertificate.key().toFile())
                 .trustManager(tls.authority.toFile()).clientAuth(ClientAuth.REQUIRE).build())
                 .addService(new PaymentBankConnectorGrpc.PaymentBankConnectorImplBase() {
+                    @Override public void lookupPaymentBank(LookupPaymentBankRequest request,
+                                                            StreamObserver<LookupPaymentBankResponse> observer) {
+                        lookupRequest.set(request);
+                        if (neverRespond.get()) return;
+                        if (failure.get() != null) { observer.onError(failure.get().asRuntimeException()); return; }
+                        observer.onNext(lookupResponse.get());
+                        observer.onCompleted();
+                    }
                     @Override public void submitPaymentBank(SubmitPaymentBankRequest request,
                                                             StreamObserver<SubmitPaymentBankResponse> observer) {
                         attempts.incrementAndGet();
@@ -181,6 +195,81 @@ class GrpcBankGatewayTest {
         assertThat(accepted.get(PAYMENT_ID.toString()).getRevision()).isEqualTo(6);
     }
 
+    @Test void lookupRecoversALostAcceptanceWithoutSubmittingOrFetchingSignaturesAgain() {
+        acceptThenLoseResponse.set(true);
+        var original = payment();
+        assertThat(gateway.send(original)).isEqualTo(BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"));
+        var submitted = accepted.get(PAYMENT_ID.toString());
+        var found = lookup(BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED).setBankPaymentId("BANK-123");
+        lookupResponse.set(found.build());
+        gateway.close();
+        gateway = new GrpcBankGateway(properties(1500), (client, request) -> {
+            throw new AssertionError("Lookup must not depend on the signing service");
+        }, new PaymentTestSigningPolicy(false, new MockEnvironment()));
+        assertThat(gateway.lookup(original)).isEqualTo(new BankLookup.Accepted("BANK-123", null));
+        assertThat(lookupRequest.get()).isEqualTo(LookupPaymentBankRequest.newBuilder()
+                .setPaymentId(submitted.getPaymentId()).setClientId(submitted.getClientId()).setContentHash(submitted.getContentHash()).build());
+        var replacement = UUID.fromString("1b1c2d3e-4f50-4a61-8b72-9c83ad94be05");
+        lookupResponse.set(found.setUetr(replacement.toString()).build());
+        assertThat(gateway.lookup(original)).isEqualTo(new BankLookup.Accepted("BANK-123", replacement));
+        assertThat(attempts.get()).isOne();
+    }
+
+    @Test void onlyExplicitBoundNonAcceptancePermitsResubmission() {
+        var notAccepted = lookup(BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).build();
+        var rejected = lookup(BankLookupStatus.BANK_LOOKUP_STATUS_REJECTED).build();
+        var found = lookup(BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED).setBankPaymentId("BANK-123").build();
+        lookupResponse.set(notAccepted);
+        assertThat(gateway.lookup(payment())).isEqualTo(BankLookup.Status.NOT_ACCEPTED);
+        lookupResponse.set(rejected);
+        assertThat(gateway.lookup(payment())).isEqualTo(BankLookup.Status.REJECTED);
+        for (var result : List.of(notAccepted, rejected, found)) {
+            for (var mismatch : List.of(result.toBuilder().setClientId(USER_ID.toString()).build(),
+                    result.toBuilder().setPaymentId(KEY_ID.toString()).build(),
+                    result.toBuilder().setContentHash("b".repeat(64)).build(),
+                    result.toBuilder().clearContentHash().build())) {
+                lookupResponse.set(mismatch);
+                assertThat(gateway.lookup(payment())).as("wrong identity for %s", result.getStatus()).isEqualTo(BankLookup.Status.UNKNOWN);
+            }
+        }
+        assertThat(attempts.get()).isZero();
+    }
+
+    @Test void incompleteOrContradictoryLookupsStayUnknown() {
+        var found = lookup(BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED).setBankPaymentId("BANK-123").build();
+        for (var invalid : List.of(LookupPaymentBankResponse.getDefaultInstance(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_UNKNOWN).build(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_UNKNOWN).setStatusValue(777).build(),
+                found.toBuilder().clearBankPaymentId().build(),
+                found.toBuilder().setBankPaymentId(" BANK-123").build(),
+                found.toBuilder().setBankPaymentId("a".repeat(256)).build(),
+                found.toBuilder().setUetr("").build(),
+                found.toBuilder().setUetr(PAYMENT_ID.toString()).build(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).setBankPaymentId("BANK-123").build(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).setUetr(UUID.randomUUID().toString()).build(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_REJECTED).setBankPaymentId("BANK-123").build(),
+                lookup(BankLookupStatus.BANK_LOOKUP_STATUS_REJECTED).setUetr("").build())) {
+            lookupResponse.set(invalid);
+            assertThat(gateway.lookup(payment())).as("malformed %s", invalid.getStatus()).isEqualTo(BankLookup.Status.UNKNOWN);
+        }
+        assertThat(attempts.get()).isZero();
+    }
+
+    @Test void noLookupTransportErrorProvesNonAcceptance() {
+        for (var status : List.of(Status.NOT_FOUND, Status.UNIMPLEMENTED, Status.INVALID_ARGUMENT, Status.FAILED_PRECONDITION,
+                Status.PERMISSION_DENIED, Status.UNAUTHENTICATED, Status.UNAVAILABLE, Status.DEADLINE_EXCEEDED)) {
+            failure.set(status);
+            assertThat(gateway.lookup(payment())).as(status.getCode().name()).isEqualTo(BankLookup.Status.UNKNOWN);
+        }
+        assertThat(lookupRequest.get()).isNotNull();
+        assertThat(attempts.get()).isZero();
+    }
+
+    private static LookupPaymentBankResponse.Builder lookup(BankLookupStatus status) {
+        return LookupPaymentBankResponse.newBuilder().setPaymentId(PAYMENT_ID.toString()).setClientId(CLIENT_ID.toString())
+                .setContentHash(payment().contentHash()).setStatus(status);
+    }
+
     @Test void definitiveAndRetryableConnectorResultsUseGenericCodes() {
         response.set(SubmitPaymentBankResponse.newBuilder().setRetryable(true)
                 .setCode("credential=never-forward-this-bank-diagnostic").build());
@@ -199,6 +288,7 @@ class GrpcBankGatewayTest {
                 SubmitPaymentBankResponse.newBuilder().setAccepted(true).setBankPaymentId("a".repeat(256)).build(),
                 SubmitPaymentBankResponse.newBuilder().setAccepted(true).setBankPaymentId("BANK-123").setRetryable(true).build(),
                 SubmitPaymentBankResponse.newBuilder().setBankPaymentId("BANK-123").build(),
+                SubmitPaymentBankResponse.newBuilder().setCode("REJECT").setUetr(UUID.randomUUID().toString()).build(),
                 SubmitPaymentBankResponse.getDefaultInstance(),
                 SubmitPaymentBankResponse.newBuilder().setCode(" ").build(),
                 SubmitPaymentBankResponse.newBuilder().setCode("a".repeat(65)).build(),
@@ -232,11 +322,13 @@ class GrpcBankGatewayTest {
         long started = System.nanoTime();
         assertThat(gateway.send(payment())).isEqualTo(BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"));
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(3000);
+        assertThat(gateway.lookup(payment())).isEqualTo(BankLookup.Status.UNKNOWN);
     }
 
     @Test void absentConfigurationFailsClosedAndPartialOrInvalidConfigurationFailsStartup() {
         var missing = gateway(new BankProperties(null, null, null, null, 1500));
         assertThat(missing.send(payment())).isEqualTo(BankResult.retry("BANK_CONNECTOR_UNAVAILABLE"));
+        assertThat(missing.lookup(payment())).isEqualTo(BankLookup.Status.UNKNOWN);
         assertThatThrownBy(() -> gateway(new BankProperties("localhost:9090", null, null, null, 1500)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> gateway(new BankProperties("localhost:9090", "missing.crt", "missing.key", "missing.ca", 1500)))

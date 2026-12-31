@@ -135,6 +135,6 @@ public class PaymentGrpcEndpoint extends PaymentServiceGrpc.PaymentServiceImplBa
     public void updateBankStatus(UpdateBankStatusRequest request, StreamObserver<Payment> observer) {
         responses.paymentMutation(observer, "PAYMENT_BANK_STATUS_CHANGED", "UPDATE", () -> PaymentWireMapper.payment(operations.bankStatus(PaymentWireMapper.uuid(request.getClientId()),
                 PaymentWireMapper.uuid(request.getPaymentId()), request.getBankPaymentId(), PaymentWireMapper.state(request.getState()),
-                request.getEventId(), GrpcRequestContext.workload())));
+                request.getEventId(), GrpcRequestContext.workload(), request.hasContentHash() ? request.getContentHash() : null)));
     }
 }

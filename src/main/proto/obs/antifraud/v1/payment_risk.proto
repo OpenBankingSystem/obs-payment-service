@@ -33,7 +33,7 @@ message AssessPaymentRiskRequest {
   // When the payment service received the submission; at most 60 seconds old.
   google.protobuf.Timestamp requested_at = 7;
   int64 amount_minor = 8;
-  // ISO 4217 alpha or numeric code.
+  // ISO 4217 alphabetic code; a numeric one is INVALID_REQUEST.
   string currency = 9;
   // Payment service's type, e.g. DOMESTIC or SWIFT.
   string payment_type = 10;

@@ -1,6 +1,6 @@
 # OBS Payment Service
 
-Платіжні інструкції корпоративного ДБО: створення й редагування чернетки, перевірки, підготовка до підписання, авторизація окремим сервісом, відправка, історія та банківські результати. Java 25, Spring Boot 4.0.8, Spring Framework 7, Spring Data JPA, PostgreSQL 18, Flyway, REST і Spring gRPC. Один Maven-проєкт та виконуваний JAR.
+Платіжні інструкції корпоративного ДБО: створення й редагування чернетки, перевірки, підготовка до підписання, авторизація окремим сервісом, відправка, історія та банківські результати. Java 25, Spring Boot 4.0.11, Spring Framework 7, Spring Data JPA, PostgreSQL 18, Flyway, REST і Spring gRPC. Один Maven-проєкт та виконуваний JAR.
 
 Підтримуються `DOMESTIC` (гривневі й бюджетні), `INSTANT`, `INTERNAL` (між власними рахунками), `DOMESTIC_FX` та `SWIFT`. Криптографічні підписи, групи підписантів, MFA, депозити, кредити й обмін валют належать окремим сервісам. [Рішення щодо перенесення та полів legacy](docs/domain-boundaries.md).
 
@@ -13,7 +13,8 @@ DRAFT → READY → AUTHORIZED → QUEUED → SENDING → IN_BANK → EXECUTED /
                                                └→ FAILED
 DRAFT / READY / AUTHORIZED / UNDER_REVIEW → CANCELLED
 AUTHORIZED → UNDER_REVIEW → QUEUED / REJECTED (перевірка безпеки)
-FAILED (вичерпані повтори з невідомим результатом) → QUEUED через RetryPayment
+SENDING (вичерпані повтори без відповіді банку) → OUTCOME_UNKNOWN → IN_BANK або FAILED, коли банк відповість
+OUTCOME_UNKNOWN, FAILED (банк не отримував платіж) → QUEUED через RetryPayment
 ```
 
 Редагуються лише чернетки. `READY` фіксує незмінні реквізити та SHA-256 content hash із версованого канонічного кодування. Дозволений mTLS workload сервісу підписів викликає `AuthorizePayment` з clientId, paymentId, expectedRevision, contentHash та непрозорим authorizationReference. Тут підписи не створюються і не перевіряються. Без цієї авторизації `submit` відхиляється.
@@ -24,7 +25,9 @@ FAILED (вичерпані повтори з невідомим результа
 
 REST-контролери та gRPC endpoints містять лише методи ендпоінтів; DTO, перетворення запитів і обробка transport-помилок винесені в окремі класи. Доступ до репозиторіїв проходить через application-сервіси. `PaymentReads` відповідає за читання та перевірку платежів у `readOnly`-транзакціях без ексклюзивних блокувань; `PaymentValidation` перевіряє реквізити й політики рахунків. `PaymentOperations` виконує зміни стану, а спільний `PaymentRequests` забезпечує ідемпотентність звичайних і зарплатних платежів у транзакції зміни. Ексклюзивні row/advisory locks використовуються лише в командах запису/зміни та обробці outbox. Перевірка платежу читає поточний зафіксований знімок і перевіряє `expectedRevision`; перед подальшою зміною команда повторно перевіряє ревізію під блокуванням.
 
-Outbox використовує `FOR UPDATE SKIP LOCKED`, lease token і обмежене експоненційне відкладення повторів. Мережевий виклик виконується поза транзакцією. Прострочений lease можна перехопити; застарілий worker не змінює результат. Відправка не починається раніше documentDate у `Europe/Kyiv`. `valueDate` — дата валютування для банку. Після неоднозначних збоїв повторюється **той самий paymentId**. RetryPayment дозволяє відновити вичерпані тимчасові відправки; остаточна відмова конектора не повторюється.
+Черга відправлення використовує `FOR UPDATE SKIP LOCKED`. Перед викликом конектора сервіс перевіряє строк оренди запису та ревізію платежу, змінює токен оренди й фіксує в БД потребу звірки. Мережевий виклик відбувається поза транзакцією. Відправлення починається не раніше `documentDate` у `Europe/Kyiv`. Дата валютування для банку міститься у `valueDate`.
+
+Після втрати відповіді, перезапуску під час відправлення або ручного `RetryPayment` сервіс викликає [LookupPaymentBank](docs/bank-connector.md#reconciliation) з тим самим `payment_id`. Підтверджений прийом переводить платіж у `IN_BANK`. Тільки гарантоване неприйняття дозволяє нову спробу після всіх перевірок. За невідомого результату повторюється лише запит статусу. `FAILED / DISPATCH_ATTEMPTS_EXHAUSTED` не є підтвердженням відсутності списання. Для звірки зберігайте початковий платіж.
 
 ## Перевірки та доступ
 
@@ -75,7 +78,7 @@ docker compose up -d postgres
 export PAYMENT_DB_URL='jdbc:postgresql://localhost:5436/obs_payment'
 export PAYMENT_DB_USERNAME='obs_payment'
 # установіть server PEM paths і конфігурацію інтеграцій, описані нижче
-java -jar target/obs-payment-service-0.1.0-SNAPSHOT.jar
+SPRING_PROFILES_ACTIVE=dev java -jar target/obs-payment-service-0.1.0-SNAPSHOT.jar
 ```
 
 HTTP:8080 (через TLS ingress), gRPC:9090 (обов'язковий mTLS). Публічні тільки health/liveness/readiness; readiness перевіряє БД.
@@ -89,6 +92,7 @@ HTTP:8080 (через TLS ingress), gRPC:9090 (обов'язковий mTLS). П
 | PAYMENT_BANK_UPDATERS | Окремі SPIFFE URI SAN конекторів банківських callbacks |
 | PAYMENT_BACKOFFICE_READERS | Окремі SPIFFE URI SAN Backoffice, що можуть викликати лише employee read API |
 | PAYMENT_AUTH_ADDRESS / PAYMENT_ACCESS_ADDRESS / PAYMENT_ACCOUNT_ADDRESS | gRPC адреси Auth, Corporate Access і Account |
+| PAYMENT_ACCOUNT_READER_TLS_CERTIFICATE / PAYMENT_ACCOUNT_READER_TLS_PRIVATE_KEY / PAYMENT_ACCOUNT_READER_TLS_CA | Окрема mTLS-ідентичність для `ReadAccount`, дозволена в `ACCOUNT_READERS` |
 | PAYMENT_DEPENDENCY_TLS_CERTIFICATE / PAYMENT_DEPENDENCY_TLS_PRIVATE_KEY / PAYMENT_DEPENDENCY_TLS_CA | mTLS для цих залежностей |
 | PAYMENT_BANK_ADDRESS / PAYMENT_BANK_TLS_CERTIFICATE / PAYMENT_BANK_TLS_PRIVATE_KEY / PAYMENT_BANK_TLS_CA | Адреса й mTLS банківського конектора |
 | PAYMENT_BANK_DEADLINE_MS | Deadline відправки, типово 10000 мс |
@@ -119,16 +123,16 @@ HTTP:8080 (через TLS ingress), gRPC:9090 (обов'язковий mTLS). П
 
 Якщо довідник не завантажено або сервіс недоступний, платіж не блокується: поле отримує попередження `NOT_VERIFIED`. `regulatoryAssessment` містить гривневий еквівалент за офіційним курсом на сьогодні, ознаку порога (`PAYMENT_REFERENCE_THRESHOLD_UAH`, типово 400000) і потребу валютного нагляду, якщо вона випливає з даних. Невідомі значення лишаються порожніми.
 
-Підключення: `PAYMENT_REFERENCE_ADDRESS`, `PAYMENT_REFERENCE_TLS_CERTIFICATE`, `PAYMENT_REFERENCE_TLS_PRIVATE_KEY`, `PAYMENT_REFERENCE_TLS_CA` разом, SPIFFE identity Payment — у `REFERENCE_READERS`. Без адреси коди не перевіряються. Відповіді кешуються на 5 хвилин. Санкційний скринінг ще не підключено.
+Підключення: `PAYMENT_REFERENCE_ADDRESS`, `PAYMENT_REFERENCE_TLS_CERTIFICATE`, `PAYMENT_REFERENCE_TLS_PRIVATE_KEY`, `PAYMENT_REFERENCE_TLS_CA` разом, SPIFFE identity Payment — у `REFERENCE_READERS`. Без адреси коди не перевіряються. Відповіді кешуються на 5 хвилин.
 
 ### Перевірка на санкції
 
-`submit` і `retry` звертаються до `obs-compliance-service` з отримувачем, його банком, фактичним платником і отримувачем та кореспондентами. Переказ між власними рахунками не перевіряється.
+Під час `submit`, `retry`, виходу з ручного розгляду та перед кожним фактичним відправленням перевіряються отримувач, його банк, фактичний платник і отримувач та кореспонденти. Виняток діє для `INTERNAL` між двома різними рахунками клієнта без зазначених сторін і без SWIFT-реквізитів.
 
-- Є збіг, чекаємо рішення працівника банку або платіж заблоковано → `409 PAYMENT_UNDER_REVIEW`. Клієнт не дізнається причини; платіж лишається `AUTHORIZED`, після рішення його можна відправити знову.
-- Відповіді немає або списки застаріли → `503 COMPLIANCE_UNAVAILABLE`, платіж не відправляється.
+- Якщо потрібне рішення працівника або платіж заблоковано, команда отримує `409 PAYMENT_UNDER_REVIEW`. Стан інструкції зберігається, причина клієнту не розкривається.
+- Для дозволу потрібні `CLEAR` і канонічний ненульовий UUID `screening_id`. Якщо відповідь відсутня, дозвіл неповний або списки застаріли, команда отримує `503 COMPLIANCE_UNAVAILABLE` і платіж не відправляється.
 
-Підключення: `PAYMENT_COMPLIANCE_ADDRESS`, `PAYMENT_COMPLIANCE_TLS_CERTIFICATE`, `PAYMENT_COMPLIANCE_TLS_PRIVATE_KEY`, `PAYMENT_COMPLIANCE_TLS_CA` разом; SPIFFE identity Payment — у `COMPLIANCE_SCREENING_CALLERS`. Без адреси перевірки немає, про що сервіс попереджає в журналі під час запуску.
+Задайте разом `PAYMENT_COMPLIANCE_ADDRESS`, `PAYMENT_COMPLIANCE_TLS_CERTIFICATE`, `PAYMENT_COMPLIANCE_TLS_PRIVATE_KEY` і `PAYMENT_COMPLIANCE_TLS_CA`. Додайте SPIFFE-ідентичність Payment до `COMPLIANCE_SCREENING_CALLERS`. Без конфігурації платежі, для яких потрібна перевірка, отримують `503 COMPLIANCE_UNAVAILABLE`. Часткова конфігурація зупиняє запуск.
 
 ### Антифрод і перевірка безпеки
 
@@ -146,10 +150,17 @@ AUTHORIZED ─submit─► CLEARED ──────────► QUEUED
 - Клієнт бачить лише нейтральні коди `SECURITY_REVIEW_DECLINED` і `SECURITY_REVIEW_EXPIRED`. Причини бачить аналітик у Backoffice.
 - Платежі в `UNDER_REVIEW` перевіряє фонове завдання. Перед чергою санкційна перевірка повторюється, бо за час розгляду списки могли змінитися.
 - Переказ між власними рахунками передається без отримувача.
-- `retry` не запитує антифрод повторно: це та сама вже дозволена інструкція, яку банк міг прийняти.
+- Перед кожною новою відправкою, зокрема після `retry`, сервіс звіряє хеш інструкції, стан і валюту рахунків, докази підпису й санкції. Через `CheckPaymentDispatch` він отримує актуальне рішення для початкового `assessment_id`, клієнта, платежу й хешу. Відповідь має бути не старшою за 30 секунд. Допустиме випередження годинника становить 5 секунд.
+- Відмова антифроду зупиняє відправлення з `SECURITY_REVIEW_DECLINED`. Недоступність контролів, блокування рахунку чи очікування санкційного рішення залишають платіж у `QUEUED`. Повторна перевірка через 30 секунд не витрачає спроб банківського відправлення. Відстежуйте події `DISPATCH_DEFERRED` і вік черги.
 - **Без `PAYMENT_ANTI_FRAUD_ADDRESS` жоден платіж не відправляється.**
 
 Змінні: `PAYMENT_ANTI_FRAUD_ADDRESS`, `PAYMENT_ANTI_FRAUD_TLS_CERTIFICATE`, `PAYMENT_ANTI_FRAUD_TLS_PRIVATE_KEY`, `PAYMENT_ANTI_FRAUD_TLS_CA` разом; `PAYMENT_ANTI_FRAUD_DEADLINE_MS` (1500), `PAYMENT_ANTI_FRAUD_REVIEW_INTERVAL` (PT30S), `PAYMENT_ANTI_FRAUD_POLL_INTERVAL_MS` (5000). SPIFFE identity Payment додайте до `FRAUD_PAYMENT_CALLERS`.
+
+### Оновлення черги платежів
+
+1. Оновіть антифрод для `CheckPaymentDispatch` і банківський конектор для `LookupPaymentBank`. Перевірте mTLS та дозвіл `ReadAccount` для окремого читача. Синхронізуйте годинники.
+2. Зупиніть старі відправники на всіх репліках (`PAYMENT_DISPATCH_ENABLED=false`) і дочекайтеся завершення активних запитів. Застосуйте `V14__dispatch_controls.sql`. Для старих спроб та ручних повторів міграція вимагає звірки з банком.
+3. Увімкніть оновлені відправники. Якщо стара черга не має `assessment_id`, антифрод має однозначно визначити початкову оцінку за даними інструкції. За відсутності однозначного збігу платіж чекає перевірки. Не запускайте одночасно старі й нові відправники.
 
 ### Підписи за матрицею
 

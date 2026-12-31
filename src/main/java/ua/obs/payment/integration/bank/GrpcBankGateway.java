@@ -14,6 +14,9 @@ import ua.obs.payment.domain.PaymentProblem;
 import ua.obs.payment.domain.PaymentTestSigningPolicy;
 import ua.obs.payment.integration.BankGateway;
 import ua.obs.payment.integration.BankResult;
+import ua.obs.payment.integration.BankLookup;
+import ua.obs.payment.integration.bankwire.LookupPaymentBankRequest;
+import ua.obs.payment.integration.bankwire.BankLookupStatus;
 import ua.obs.payment.integration.esign.AuthorizationEvidenceReader;
 import ua.obs.payment.integration.bankwire.PaymentBankConnectorGrpc;
 import ua.obs.payment.integration.bankwire.SubmitPaymentBankRequest;
@@ -56,11 +59,36 @@ public final class GrpcBankGateway implements BankGateway {
     }
 
     @Override
-    public BankResult send(PaymentSnapshot payment, ua.obs.payment.domain.StandingOrderMandate mandate) {
-        final BankSigningEvidence.Reference reference;
-        try { reference = BankSigningEvidence.reference(payment.authorizationReference(), testSigning); }
-        catch (PaymentProblem problem) { return new BankResult(false, null, problem.code(), false); }
-        if (channel == null) return BankResult.retry("BANK_CONNECTOR_UNAVAILABLE");
+    public BankLookup lookup(PaymentSnapshot payment) {
+        if (channel == null) return BankLookup.Status.UNKNOWN;
+        var request = LookupPaymentBankRequest.newBuilder().setClientId(payment.clientId().toString())
+                .setPaymentId(payment.id().toString()).setContentHash(payment.contentHash()).build();
+        try {
+            var response = PaymentBankConnectorGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS)
+                    .lookupPaymentBank(request);
+            if (!request.getClientId().equals(response.getClientId()) || !request.getPaymentId().equals(response.getPaymentId())
+                    || !request.getContentHash().equals(response.getContentHash())) return BankLookup.Status.UNKNOWN;
+            if (response.getStatus() == BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED) {
+                var accepted = SubmitPaymentBankResponse.newBuilder().setAccepted(true).setBankPaymentId(response.getBankPaymentId());
+                if (response.hasUetr()) accepted.setUetr(response.getUetr());
+                var checked = result(accepted.build());
+                return checked.accepted() ? new BankLookup.Accepted(checked.bankPaymentId(), checked.uetr()) : BankLookup.Status.UNKNOWN;
+            }
+            if (!response.getBankPaymentId().isEmpty() || response.hasUetr()) return BankLookup.Status.UNKNOWN;
+            return switch (response.getStatus()) {
+                case BANK_LOOKUP_STATUS_NOT_ACCEPTED -> BankLookup.Status.NOT_ACCEPTED;
+                case BANK_LOOKUP_STATUS_REJECTED -> BankLookup.Status.REJECTED;
+                default -> BankLookup.Status.UNKNOWN;
+            };
+        } catch (StatusRuntimeException missing) {
+            return BankLookup.Status.UNKNOWN;
+        }
+    }
+
+    @Override
+    public Prepared prepare(PaymentSnapshot payment, ua.obs.payment.domain.StandingOrderMandate mandate) {
+        var reference = BankSigningEvidence.reference(payment.authorizationReference(), testSigning);
+        if (channel == null) throw new PaymentProblem(503, "BANK_CONNECTOR_UNAVAILABLE");
         var createdAt = payment.createdAt();
         var builder = SubmitPaymentBankRequest.newBuilder()
                 .setPaymentId(payment.id().toString()).setClientId(payment.clientId().toString())
@@ -74,9 +102,13 @@ public final class GrpcBankGateway implements BankGateway {
             var evidence = evidenceReader.read(payment.clientId(), reference.requestId());
             request = BankSigningEvidence.bind(payment, mandate, reference, evidence, testSigning, builder).build();
         } catch (PaymentProblem problem) {
-            return problem.httpStatus() >= 500 ? BankResult.retry("SIGNING_EVIDENCE_UNAVAILABLE")
-                    : new BankResult(false, null, problem.code(), false);
+            if (problem.httpStatus() >= 500) throw new PaymentProblem(503, "SIGNING_EVIDENCE_UNAVAILABLE");
+            throw problem;
         }
+        return () -> submit(request);
+    }
+
+    private BankResult submit(SubmitPaymentBankRequest request) {
         try {
             var response = PaymentBankConnectorGrpc.newBlockingStub(channel)
                     .withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS).submitPaymentBank(request);
@@ -105,7 +137,7 @@ public final class GrpcBankGateway implements BankGateway {
             }
             return new BankResult(true, bankId, "BANK_ACCEPTED", false, uetr);
         }
-        if (!bankId.isEmpty()) return BankResult.retry("INVALID_BANK_CONNECTOR_RESPONSE");
+        if (!bankId.isEmpty() || response.hasUetr()) return BankResult.retry("INVALID_BANK_CONNECTOR_RESPONSE");
         if (response.getRetryable()) return BankResult.retry("BANK_CONNECTOR_RETRYABLE");
         // An empty/default response must never terminate an instruction as a definitive rejection.
         String code = response.getCode();

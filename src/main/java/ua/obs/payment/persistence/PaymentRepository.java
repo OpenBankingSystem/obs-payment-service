@@ -17,7 +17,7 @@ public interface PaymentRepository extends JpaRepository<PaymentEntity, UUID>, J
     List<String> usedNumbers(@Param("client") UUID clientId, @Param("numbers") Collection<String> numbers);
     /** Signed payments without a bank posting. A posting may never name its payment, so an executed one is waited for only a few days. */
     @Query("select p from PaymentEntity p where p.clientId=:client and (p.state in (ua.obs.payment.domain.PaymentState.AUTHORIZED, ua.obs.payment.domain.PaymentState.UNDER_REVIEW, "
-            + "ua.obs.payment.domain.PaymentState.QUEUED, ua.obs.payment.domain.PaymentState.SENDING, ua.obs.payment.domain.PaymentState.IN_BANK) "
+            + "ua.obs.payment.domain.PaymentState.QUEUED, ua.obs.payment.domain.PaymentState.SENDING, ua.obs.payment.domain.PaymentState.OUTCOME_UNKNOWN, ua.obs.payment.domain.PaymentState.IN_BANK) "
             + "or p.state=ua.obs.payment.domain.PaymentState.EXECUTED and p.updatedAt>:executedAfter) "
             + "and not exists (select 1 from AccountOperationEntity o where o.paymentId=p.id) order by p.id desc")
     List<PaymentEntity> unposted(@Param("client") UUID clientId, @Param("executedAfter") java.time.Instant executedAfter, Limit limit);

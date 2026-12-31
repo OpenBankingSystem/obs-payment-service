@@ -24,6 +24,13 @@ class PaymentRulesTest {
         assertThat(PaymentRules.validUkrainianIban(BENEFICIARY.account())).isTrue();
         assertThat(PaymentRules.validate(domestic(BENEFICIARY, "UAH", List.of()), true)).isEmpty();
         assertThat(PaymentRules.validate(domestic(BENEFICIARY, "980", List.of()), true)).isEmpty();
+        assertThat(domestic(BENEFICIARY, "980", List.of()).withAlphabeticCurrency()).isEqualTo(domestic(BENEFICIARY, "UAH", List.of()));
+        assertThat(PaymentRules.alphabeticCurrency("840")).isEqualTo("USD");
+        assertThat(PaymentRules.currencyCodes("980")).containsExactlyInAnyOrder("UAH", "980");
+        // Unknown and unset codes are left for validation to refuse.
+        assertThat(PaymentRules.alphabeticCurrency("000")).isEqualTo("000");
+        assertThat(PaymentRules.validCurrency("000")).isFalse();
+        assertThat(PaymentRules.alphabeticCurrency(null)).isNull();
     }
     @Test void domesticChecksumAndBankMismatchAreRejected() {
         var wrong = new Party("UA703223130000026000999010090", BENEFICIARY.name(), BENEFICIARY.taxId(), "322313", "Банк", "UA", null, "U", null, null);
